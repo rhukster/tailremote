@@ -5,7 +5,7 @@ import Foundation
 /// Invoked when the executable receives a known subcommand (e.g. `tailremote status`).
 enum TailRemoteCLI {
     private static let subcommands = [
-        "start", "stop", "url", "status", "update", "display", "direct", "wake", "help", "--help", "-h"
+        "start", "stop", "url", "status", "update", "display", "direct", "consolidate", "wake", "help", "--help", "-h"
     ]
 
     static func shouldHandle(_ args: [String]) -> Bool {
@@ -55,6 +55,8 @@ enum TailRemoteCLI {
             code = runDisplay(args: rest)
         case "direct":
             code = runDirect(args: rest)
+        case "consolidate":
+            code = runConsolidate(args: rest)
         case "wake":
             code = runWake(args: rest)
         default:
@@ -81,6 +83,10 @@ enum TailRemoteCLI {
           tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener
           tailremote direct off              Disable Direct Network listener
           tailremote direct rotate-token     Generate a new Direct Network access token
+          tailremote consolidate on [--width W --height H [--hidpi]] | off
+                                             Give each remote session its own virtual display
+                                             (default 1440x900 HiDPI) with every window on it,
+                                             and put everything back when the last viewer leaves
           tailremote wake <peer|mac>         Send Wake-on-LAN packet to an offline peer or MAC
           tailremote --help                  Show this help message
 
@@ -285,6 +291,27 @@ enum TailRemoteCLI {
         default:
             return fail("Unknown display subcommand: \(action)")
         }
+    }
+
+    private static func runConsolidate(args: [String]) -> Int32 {
+        guard let action = args.first, action == "on" || action == "off" else {
+            return fail("Usage: tailremote consolidate on [--width W --height H [--hidpi]] | off")
+        }
+        // The host reads this setting when each session starts, so no restart is needed.
+        var root = SettingsStore.readDictionary()
+        root[PlatformDisplays.consolidateSettingKey] = action == "on"
+        if action == "on", let width = intFlag("--width", in: args), let height = intFlag("--height", in: args) {
+            root[PlatformDisplays.consolidateSizeKey] = ["width": width, "height": height, "hiDPI": args.contains("--hidpi")]
+        }
+        do {
+            try SettingsStore.writeDictionary(root)
+        } catch {
+            return fail(error.localizedDescription)
+        }
+        out(action == "on"
+            ? "Consolidate: on. Each session gets its own virtual display with every window on it, removed again when the last viewer leaves."
+            : "Consolidate: off.")
+        return 0
     }
 
     private static func runDirect(args: [String]) -> Int32 {
@@ -509,6 +536,11 @@ enum TailRemoteCLI {
             out("Displays: none")
         } else {
             printSection("Displays:", displays.map(formatDisplayLine))
+        }
+        if let consolidate = status["consolidate"] as? [String: Any], consolidate["enabled"] as? Bool == true {
+            let state = consolidate["active"] as? Bool == true ? " (active)"
+                : consolidate["suspended"] as? Bool == true ? " (suspended: taken back at the Mac)" : ""
+            out("Consolidate: on\(state)")
         }
         let sessions = status["sessions"] as? [[String: Any]] ?? []
         let connections = status["connections"] as? Int ?? 0

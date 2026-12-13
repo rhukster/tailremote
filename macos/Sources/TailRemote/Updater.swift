@@ -171,6 +171,9 @@ final class AppUpdater {
     }
 
     func startAutomaticChecks() {
+        // Fork build: an automatic update would replace it with the official release.
+        // `tailremote update` still installs the official build on request.
+        if Self.isForkBuild { return }
         guard periodicTask == nil else { return }
         periodicTask = Task { [weak self] in
             // Delay initial check so startup stays snappy.
@@ -182,7 +185,10 @@ final class AppUpdater {
         }
     }
 
+    static let isForkBuild = true
+
     func checkIfStale(minInterval: TimeInterval = 30 * 60) {
+        if Self.isForkBuild { return }
         guard Date().timeIntervalSince(lastCheckedAt) >= minInterval else { return }
         Task { [weak self] in
             await self?.checkForUpdates(manual: false)

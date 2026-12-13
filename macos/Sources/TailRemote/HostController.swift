@@ -31,6 +31,8 @@ final class HostController {
         engine.onAllSessionsClosed = { [weak self] in
             self?.scheduleDisplayRestore()
         }
+        LocalInputGuard.shared.start()
+        LocalInputGuard.shared.onEscape = { [weak self] in self?.localTakeover() }
         engine.onSessionCountChanged = { [weak self] count in
             self?.transfer.setWatching(count > 0)
         }
@@ -46,12 +48,45 @@ final class HostController {
         return engine
     }()
 
+    /// When the person at the Mac pressed Escape to take it back. Consolidation stays off until
+    /// the Mac has had no local input for five minutes, so a viewer's automatic reconnect gets an
+    /// ordinary session instead of blacking the screens again.
+    private var localTakeoverAt: Date?
+
+    var consolidationSuspended: Bool {
+        guard localTakeoverAt != nil else { return false }
+        if LocalInputGuard.shared.secondsSinceLocalInput > 300 {
+            localTakeoverAt = nil
+            return false
+        }
+        return true
+    }
+
+    private func localTakeover() {
+        guard displays.isConsolidated, localTakeoverAt == nil else { return }
+        localTakeoverAt = Date()
+        ForkLog.write("local takeover: Escape pressed at the Mac")
+        restoreTask?.cancel()
+        media.closeAll(reason: "taken back at the Mac")
+        restoreTask?.cancel()
+        restoreTask = Task { [weak self] in
+            guard let self else { return }
+            await self.displays.releaseConsolidation()
+            self.displays.removeSessionVirtual()
+            await self.displays.restorePhysicalModes()
+            LocalInputGuard.speak("Remote session ended.")
+        }
+    }
+
     private func scheduleDisplayRestore() {
         restoreTask?.cancel()
         restoreTask = Task { [weak self] in
             // Virtual display teardown grace period.
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled, let self, self.media.sessionCount == 0 else { return }
+            await self.displays.releaseConsolidation()
+            guard !Task.isCancelled, self.media.sessionCount == 0 else { return }
+            self.displays.removeSessionVirtual()
             await self.displays.restorePhysicalModes()
         }
     }
@@ -161,6 +196,7 @@ final class HostController {
                     "launchAtLogin": SMAppService.mainApp.status == .enabled,
                     "connections": media.sessionCount, "sessions": await media.sessionSummaries(),
                     "displays": displays.list(),
+                    "consolidate": ["enabled": displays.consolidateEnabled, "active": displays.isConsolidated, "suspended": consolidationSuspended],
                     "codecs": media.supportedCodecs, "localSettings": req.local,
                     "update": AppUpdater.shared.remoteStatusPayload(),
                     "direct": directStatusPayload(includeToken: req.local),
@@ -244,6 +280,11 @@ final class HostController {
                           let audio = JSONObject.bool(o, "audio") else {
                         throw PlatformError("Invalid offer payload.", status: 400)
                     }
+                    if displays.consolidateEnabled && !consolidationSuspended {
+                        // A reconnect inside the restore grace period keeps the consolidated desktop.
+                        restoreTask?.cancel()
+                        await displays.consolidate()
+                    }
                     guard let display = displays.resolve(displayID) else {
                         throw PlatformError("This display is unavailable.", status: 404)
                     }
@@ -296,6 +337,14 @@ final class HostController {
                         switchDirection: switchDirection, trace: trace
                     )
                     response = ["sessionID": result.sessionID, "sdp": result.sdp]
+                    if displays.isConsolidatedAlias(displayID) || displays.isRemovedSessionVirtual(displayID) {
+                        // The viewer asked for a display that is off or gone and got another one;
+                        // have it re-read the display list so its display menu shows the right name.
+                        Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(3))
+                            self?.media.broadcast("display-configuration-changed")
+                        }
+                    }
                 } catch {
                     media.lastSessionError = error.localizedDescription
                     throw error
@@ -357,7 +406,7 @@ final class HostController {
                 }
                 response = stats
             case ("DELETE", let p) where p.hasPrefix("/api/sessions/"):
-                media.close(sessionID: String(p.dropFirst("/api/sessions/".count)))
+                media.close(sessionID: String(p.dropFirst("/api/sessions/".count)), reason: "viewer closed it")
                 response = [:] as [String: String]
             case ("GET", "/api/drop-target"), ("POST", "/api/drop-target"):
                 let x: Double?, y: Double?, displayParam: String?
