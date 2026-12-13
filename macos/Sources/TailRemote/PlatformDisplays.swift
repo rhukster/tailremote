@@ -86,6 +86,7 @@ final class PlatformDisplays {
     /// A physical display turned off (or mirrored onto the virtual display) while sessions are active.
     private struct ConsolidatedDisplay {
         let key: String
+        let name: String
         let origin: CGPoint
         let mode: CGDisplayMode?
     }
@@ -95,6 +96,14 @@ final class PlatformDisplays {
     nonisolated static let consolidateSizeKey = "consolidateDisplaySize"
     /// True when the virtual display was created for the current session rather than by the user.
     private var sessionVirtual = false
+    /// The display menu entry for the session's virtual desktop. It is listed (as the primary
+    /// display) even before the virtual display exists; choosing it consolidates.
+    nonisolated static let sessionDisplayID = "tailremote-session"
+    /// Size the viewer asked for (it matches its own screen) before the session display exists.
+    private var sessionSizeOverride: VirtualSpec?
+    /// When the person at the Mac pressed Escape to take it back.
+    private var localTakeoverAt: Date?
+
     /// IDs of session displays that have since been removed. A viewer reconnecting to one of
     /// them (after Escape at the Mac, say) gets the main display instead of an error.
     private var removedSessionVirtualIDs: Set<String> = []
@@ -135,8 +144,46 @@ final class PlatformDisplays {
 
     var isConsolidated: Bool { !consolidated.isEmpty }
 
+    /// Consolidation stays off after a local takeover until the Mac has had no local input for
+    /// five minutes, so a viewer's automatic reconnect gets the physical displays.
+    var consolidationSuspended: Bool {
+        guard localTakeoverAt != nil else { return false }
+        if LocalInputGuard.shared.secondsSinceLocalInput > 300 {
+            localTakeoverAt = nil
+            return false
+        }
+        return true
+    }
+
+    func noteLocalTakeover() { localTakeoverAt = Date() }
+
+    /// Whether the display menu offers the session's virtual desktop. Not when a permanent
+    /// virtual display (`tailremote display add`) exists: that one works as in stock TailRemote.
+    var sessionModeAvailable: Bool {
+        consolidateEnabled && !consolidationSuspended && (monitor == nil || sessionVirtual)
+    }
+
+    func setSessionSize(width: Int, height: Int, hiDPI: Bool) throws {
+        let limit = hiDPI ? 4096 : 8192
+        guard (1...limit).contains(width), (1...limit).contains(height) else {
+            throw PlatformError("Display dimensions must be between 1 and \(limit) pixels per side.")
+        }
+        sessionSizeOverride = VirtualSpec(width: width, height: height, hiDPI: hiDPI)
+    }
+
+    /// The menu entry for the session display before it exists.
+    func sessionRow() -> [String: Any] {
+        let spec = sessionVirtualSpec
+        let scale = spec.hiDPI ? 2 : 1
+        return ["id": Self.sessionDisplayID, "name": "TailRemote Display",
+                "width": spec.width, "height": spec.height,
+                "pixelWidth": spec.width * scale, "pixelHeight": spec.height * scale, "refreshRate": 60,
+                "primary": true, "isVirtual": true, "canRestore": false]
+    }
+
     /// The size of the display created for a session when no virtual display exists.
     private var sessionVirtualSpec: VirtualSpec {
+        if let sessionSizeOverride { return sessionSizeOverride }
         let dict = SettingsStore.readDictionary(from: file)[Self.consolidateSizeKey] as? [String: Any]
         return dict.flatMap { VirtualSpec(dictionary: $0) } ?? VirtualSpec(width: 1440, height: 900, hiDPI: true)
     }
@@ -155,7 +202,7 @@ final class PlatformDisplays {
     /// the Dock sizes itself to the largest display in the mirror set and ends up off screen.
     /// `.forAppOnly` makes WindowServer revert the change if TailRemote exits or crashes.
     @discardableResult
-    func consolidate() async -> Bool {
+    func consolidate(beforeDisplaysOff: ((CGDirectDisplayID) async -> Void)? = nil) async -> Bool {
         // A release still in flight would undo this one as soon as it finishes.
         while releasing { try? await Task.sleep(for: .milliseconds(100)) }
         if isConsolidated {
@@ -190,10 +237,12 @@ final class PlatformDisplays {
         }
         var saved: [CGDirectDisplayID: ConsolidatedDisplay] = [:]
         for pid in physical {
-            saved[pid] = ConsolidatedDisplay(key: stableID(pid) ?? "", origin: CGDisplayBounds(pid).origin,
+            let name = NSScreen.screens.first { $0.platformDisplayID == pid }?.localizedName ?? "Display"
+            saved[pid] = ConsolidatedDisplay(key: stableID(pid) ?? "", name: name, origin: CGDisplayBounds(pid).origin,
                                              mode: CGDisplayCopyDisplayMode(pid))
         }
         let virtualOrigin = CGDisplayBounds(vid).origin
+        await beforeDisplaysOff?(vid)
         guard configureConsolidation(vid: vid, physical: physical, disable: true)
                 || configureConsolidation(vid: vid, physical: physical, disable: false) else { return false }
         consolidated = saved
@@ -515,6 +564,12 @@ final class PlatformDisplays {
     func resolve(_ id: String) -> CGDirectDisplayID? {
         if id == "main" { return CGMainDisplayID() }
         if id == "virtual" { return monitor?.displayID }
+        if id == Self.sessionDisplayID {
+            // Without a session display (session mode off, or taken back at the Mac) the viewer
+            // gets the main display.
+            if sessionVirtual, let vid = monitor?.displayID { return vid }
+            return CGMainDisplayID()
+        }
         // A consolidated physical display now shows the virtual display's contents.
         if consolidated.values.contains(where: { $0.key == id }) { return monitor?.displayID }
         if let found = NSScreen.screens.compactMap(\.platformDisplayID).first(where: { stableID($0) == id }) { return found }
@@ -617,6 +672,9 @@ final class PlatformDisplays {
         ]
         if !virtual {
             info["modes"] = PlatformDisplayMode.compatibleModes(on: id, current: mode)
+        } else if sessionVirtual {
+            info["id"] = Self.sessionDisplayID
+            info["name"] = "TailRemote Display"
         }
         return info
     }
@@ -627,6 +685,27 @@ final class PlatformDisplays {
         }
         if let id = monitor?.displayID, !rows.contains(where: { $0["isVirtual"] as? Bool == true }), let pending = row(id) {
             rows.append(pending)
+        }
+        if isConsolidated {
+            // The physical displays are off but stay in the menu: choosing one leaves the
+            // virtual desktop and turns them back on.
+            for display in consolidated.values.sorted(by: { $0.origin.x < $1.origin.x })
+            where !rows.contains(where: { $0["id"] as? String == display.key }) {
+                var off: [String: Any] = ["id": display.key, "name": display.name + " (off)",
+                                          "primary": false, "isVirtual": false, "canRestore": false]
+                if let mode = display.mode {
+                    off["width"] = mode.width; off["height"] = mode.height
+                    off["pixelWidth"] = mode.pixelWidth; off["pixelHeight"] = mode.pixelHeight
+                    off["refreshRate"] = mode.refreshRate
+                }
+                rows.append(off)
+            }
+        } else if sessionModeAvailable && monitor == nil {
+            rows.insert(sessionRow(), at: 0)
+        }
+        if isConsolidated || (sessionModeAvailable && monitor == nil) {
+            // The session display is the default choice for a new viewer.
+            for i in rows.indices { rows[i]["primary"] = rows[i]["id"] as? String == Self.sessionDisplayID }
         }
         return rows
     }

@@ -279,7 +279,12 @@ export function initSession({
     const prefs = getPrefs();
     if (!display || !prefs) return;
     claimTab(display.id);
-    if (hadPicture) {
+    const settingUpVirtual = display.id === 'tailremote-session' && !host.consolidate?.active;
+    if (settingUpVirtual) {
+      showConnection(t('conn.settingUpVirtual'));
+      $('connectionSub').textContent = t('conn.settingUpVirtualSub', { name: host.name });
+      $('connectionSub').hidden = false;
+    } else if (hadPicture) {
       connectOverlayTimer = setTimeout(() => {
         if (generation === version) showConnection(t('conn.connectingTo', { name: host.name }));
       }, 1500);

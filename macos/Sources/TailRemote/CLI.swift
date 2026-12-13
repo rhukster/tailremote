@@ -84,9 +84,12 @@ enum TailRemoteCLI {
           tailremote direct off              Disable Direct Network listener
           tailremote direct rotate-token     Generate a new Direct Network access token
           tailremote consolidate on [--width W --height H [--hidpi]] | off
-                                             Give each remote session its own virtual display
-                                             (default 1440x900 HiDPI) with every window on it,
-                                             and put everything back when the last viewer leaves
+                                             The display menu offers TailRemote Display (default):
+                                             a virtual desktop sized to the viewer's screen with
+                                             every window on it and the Mac's own displays off,
+                                             or the physical displays. Escape at the Mac takes it
+                                             back. --width/--height set the size for viewers
+                                             that don't send their screen size
           tailremote wake <peer|mac>         Send Wake-on-LAN packet to an offline peer or MAC
           tailremote --help                  Show this help message
 

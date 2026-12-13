@@ -409,6 +409,12 @@ function startViewer() {
           if (!isSelectionCurrent(generation) || current !== prevSession) return;
         }
         const mode = streamMode(prefs);
+        const settingUpVirtual = display.id === 'tailremote-session' && !host.consolidate?.active;
+        if (settingUpVirtual) {
+          showConnection(t('conn.settingUpVirtual'));
+          $('connectionSub').textContent = t('conn.settingUpVirtualSub', { name: host.name });
+          $('connectionSub').hidden = false;
+        }
         const switchReq = api('/api/sessions/' + encodeURIComponent(prevSession.id) + '/display', 'POST', {
           displayId: display.id,
           fps: mode.fps,
@@ -421,6 +427,10 @@ function startViewer() {
           await switchReq;
         } finally {
           if (prevSession.switching) prevSession.switching = null;
+        }
+        if (settingUpVirtual) {
+          $('connection').hidden = true;
+          $('connectionSub').hidden = true;
         }
         if (!isSelectionCurrent(generation) || current !== prevSession) return;
         claimTab(display.id);
@@ -551,6 +561,47 @@ function startViewer() {
   stage.addEventListener('pointerdown', () => {
     if (!toolbar.classList.contains('collapsed') && !panel.open) collapse();
   });
+
+  // Control-Option + Left/Right or 1-9 switches display without the display menu. Caught before
+  // the stage forwards keys, so the host never sees them. (Control-arrows alone are taken by macOS
+  // Spaces on the viewer, Command-digits by the browser, Option-arrows by text editing.)
+  const displayHotkey = (e) => {
+    if (!e.ctrlKey || !e.altKey || e.metaKey || e.shiftKey) return null;
+    if (e.code === 'ArrowLeft') return -1;
+    if (e.code === 'ArrowRight') return 1;
+    const digit = /^Digit([1-9])$/.exec(e.code);
+    return digit ? { index: Number(digit[1]) - 1 } : null;
+  };
+  let hotkeySwitching = false;
+  window.addEventListener('keydown', async (e) => {
+    const action = displayHotkey(e);
+    if (action === null) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (hotkeySwitching || !display || e.repeat) return;
+    hotkeySwitching = true;
+    try {
+      const status = await api('/api/status');
+      host = status;
+      const list = status.displays || [];
+      if (list.length < 2) return;
+      const at = Math.max(0, list.findIndex((d) => d.id === display.id));
+      const next = typeof action === 'number'
+        ? list[(at + action + list.length) % list.length]
+        : list[action.index];
+      if (next && next.id !== display.id) await selectDisplay(next, true);
+    } catch {
+      // Keep the current display if the host can't be reached.
+    } finally {
+      hotkeySwitching = false;
+    }
+  }, true);
+  window.addEventListener('keyup', (e) => {
+    if (displayHotkey(e) !== null) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
 
   const zoom = touchViewer ? createZoom(stage, video) : createDesktopView(stage, video, $('desktopExtent'), () => (
     display && display.width > 0 ? display.pixelWidth / display.width : devicePixelRatio

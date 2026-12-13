@@ -21,6 +21,8 @@ const DICT = {
     'keys.hide': 'Hide keyboard',
     'conn.connecting': 'Connecting to your desktop…',
     'conn.connectingTo': 'Connecting to {name}…',
+    'conn.settingUpVirtual': 'Setting up the virtual display…',
+    'conn.settingUpVirtualSub': '{name} is turning off its own displays and moving every window onto a display sized for this screen. This takes a few seconds.',
     'conn.authPrompt': 'Enter access token to connect',
     'conn.authPlaceholder': 'Access token',
     'conn.connect': 'Connect',

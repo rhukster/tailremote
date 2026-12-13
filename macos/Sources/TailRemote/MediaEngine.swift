@@ -231,6 +231,10 @@ final class MediaEngine {
         return result
     }
 
+    func isShowing(displayID: CGDirectDisplayID) -> Bool {
+        sessions.values.contains { $0.displayID == displayID }
+    }
+
     func closeAll(reason: String) {
         for id in Array(sessions.keys) { close(sessionID: id, reason: reason) }
     }
