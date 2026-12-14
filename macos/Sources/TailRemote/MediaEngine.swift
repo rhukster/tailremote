@@ -235,6 +235,13 @@ final class MediaEngine {
         sessions.values.contains { $0.displayID == displayID }
     }
 
+    /// Moves every session that isn't already on `displayID` onto it, keeping its stream settings.
+    func moveAllSessions(to displayID: CGDirectDisplayID) async {
+        for (id, session) in sessions where session.displayID != displayID {
+            _ = try? await switchDisplay(sessionID: id, displayID: displayID, maxBitrateMbps: nil, updateBitrate: false, fps: nil)
+        }
+    }
+
     func closeAll(reason: String) {
         for id in Array(sessions.keys) { close(sessionID: id, reason: reason) }
     }

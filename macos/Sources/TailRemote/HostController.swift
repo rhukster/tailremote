@@ -183,7 +183,8 @@ final class HostController {
                     "launchAtLogin": SMAppService.mainApp.status == .enabled,
                     "connections": media.sessionCount, "sessions": await media.sessionSummaries(),
                     "displays": displays.list(),
-                    "consolidate": ["enabled": displays.consolidateEnabled, "active": displays.isConsolidated, "suspended": displays.consolidationSuspended],
+                    "consolidate": ["enabled": displays.consolidateEnabled, "active": displays.isConsolidated, "suspended": displays.consolidationSuspended,
+                                    "type": displays.preferredVirtualType],
                     "codecs": media.supportedCodecs, "localSettings": req.local,
                     "update": AppUpdater.shared.remoteStatusPayload(),
                     "direct": directStatusPayload(includeToken: req.local),
@@ -463,6 +464,36 @@ final class HostController {
                 } else {
                     throw PlatformError("Expected clipboard text, html, or files.", status: 400)
                 }
+            case ("POST", "/api/virtual-type"):
+                // The Desktop | Extra switch on the virtual display's row converts it in place.
+                let v = try JSONObject.decode(req.body)
+                guard let type = v["type"] as? String, type == "desktop" || type == "extra" else {
+                    throw PlatformError("Supply type: desktop or extra.", status: 400)
+                }
+                switch (displays.currentVirtualType, type) {
+                case ("desktop", "extra"):
+                    try displays.setConsolidateEnabled(false)
+                    restoreTask?.cancel()
+                    if displays.isConsolidated { await displays.releaseConsolidation() }
+                    try displays.makeVirtualPermanent()
+                case ("extra", "desktop"):
+                    guard !displays.consolidationSuspended else {
+                        throw PlatformError("The Mac was just taken back locally; try again in a few minutes.", status: 409)
+                    }
+                    try displays.makeVirtualSession()
+                    try displays.setConsolidateEnabled(true)
+                    restoreTask?.cancel()
+                    if media.sessionCount > 0 {
+                        // Streams on a physical display move to the virtual one before those go off.
+                        _ = await displays.consolidate { [weak self] vid in await self?.media.moveAllSessions(to: vid) }
+                    } else {
+                        displays.removeSessionVirtual()
+                    }
+                default:
+                    break
+                }
+                try displays.setPreferredVirtualType(type)
+                response = ["type": type]
             case ("POST", "/api/consolidate"):
                 // The viewer's "+ Virtual desktop" row turns this on; the × on TailRemote Display turns it off.
                 let v = try JSONObject.decode(req.body)

@@ -138,6 +138,46 @@ final class PlatformDisplays {
         try save(next)
     }
 
+    nonisolated static let virtualTypeKey = "virtualDisplayType"
+
+    /// The type "+ Add virtual display" creates: "desktop" (default) or "extra".
+    var preferredVirtualType: String {
+        SettingsStore.readDictionary(from: file)[Self.virtualTypeKey] as? String == "extra" ? "extra" : "desktop"
+    }
+
+    func setPreferredVirtualType(_ type: String) throws {
+        var root = SettingsStore.readDictionary(from: file)
+        root[Self.virtualTypeKey] = type
+        try SettingsStore.writeDictionary(root, to: file)
+    }
+
+    /// The live virtual display's type, if there is one.
+    var currentVirtualType: String? {
+        monitor == nil ? nil : (sessionVirtual ? "desktop" : "extra")
+    }
+
+    /// Desktop -> extra: the session display (already released) stays as a saved, permanent display.
+    func makeVirtualPermanent() throws {
+        guard sessionVirtual, let id = monitor?.displayID, let mode = CGDisplayCopyDisplayMode(id) else { return }
+        var next = settings
+        next.virtualDisplay = VirtualSpec(width: mode.width, height: mode.height, hiDPI: mode.pixelWidth > mode.width)
+        try save(next)
+        sessionVirtual = false
+        ForkLog.write("virtual display converted to an extra display")
+    }
+
+    /// Extra -> desktop: the permanent display stops being saved and becomes the session display.
+    func makeVirtualSession() throws {
+        guard !sessionVirtual, monitor != nil else { return }
+        var next = settings
+        next.virtualDisplay = nil
+        next.originalModes?["virtual"] = nil
+        next.appliedModes?["virtual"] = nil
+        try save(next)
+        sessionVirtual = true
+        ForkLog.write("virtual display converted to the virtual desktop")
+    }
+
     func setConsolidateEnabled(_ enabled: Bool) throws {
         var root = SettingsStore.readDictionary(from: file)
         root[Self.consolidateSettingKey] = enabled

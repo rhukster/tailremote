@@ -1,11 +1,12 @@
 import AppKit
 import Foundation
+import ServiceManagement
 
 /// Agent- and script-friendly CLI entrypoint embedded inside the TailRemote binary.
 /// Invoked when the executable receives a known subcommand (e.g. `tailremote status`).
 enum TailRemoteCLI {
     private static let subcommands = [
-        "start", "stop", "url", "status", "update", "display", "direct", "consolidate", "wake", "help", "--help", "-h"
+        "start", "stop", "url", "status", "update", "display", "direct", "consolidate", "services", "wake", "help", "--help", "-h"
     ]
 
     static func shouldHandle(_ args: [String]) -> Bool {
@@ -57,6 +58,8 @@ enum TailRemoteCLI {
             code = runDirect(args: rest)
         case "consolidate":
             code = runConsolidate(args: rest)
+        case "services":
+            code = runServices(args: rest)
         case "wake":
             code = runWake(args: rest)
         default:
@@ -83,6 +86,9 @@ enum TailRemoteCLI {
           tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener
           tailremote direct off              Disable Direct Network listener
           tailremote direct rotate-token     Generate a new Direct Network access token
+          tailremote services [register|unregister]
+                                             Launch at login / remote unlock status; re-registering
+                                             fixes them after the app's signature changes
           tailremote consolidate on [--width W --height H [--hidpi]] | off
                                              The display menu offers TailRemote Display (default):
                                              a virtual desktop sized to the viewer's screen with
@@ -294,6 +300,38 @@ enum TailRemoteCLI {
         default:
             return fail("Unknown display subcommand: \(action)")
         }
+    }
+
+    /// `tailremote services [register|unregister]`: login item and Lock Screen daemon status, with real errors.
+    private static func runServices(args: [String]) -> Int32 {
+        func name(_ s: SMAppService.Status) -> String {
+            switch s {
+            case .notRegistered: return "not registered"
+            case .enabled: return "enabled"
+            case .requiresApproval: return "requires approval (System Settings > General > Login Items)"
+            case .notFound: return "not found"
+            @unknown default: return "unknown (\(s.rawValue))"
+            }
+        }
+        let services: [(String, SMAppService)] = [
+            ("Launch at login", .mainApp),
+            ("Remote unlock daemon", .daemon(plistName: "com.reddawn.tailremote.daemon.plist")),
+        ]
+        var code: Int32 = 0
+        for (label, service) in services {
+            if let action = args.first {
+                do {
+                    if action == "register" { try service.register() }
+                    else if action == "unregister" { try service.unregister() }
+                } catch {
+                    let ns = error as NSError
+                    print("\(label): \(action) failed: \(ns.domain) \(ns.code) \(ns.localizedDescription)")
+                    code = 1
+                }
+            }
+            print("\(label): \(name(service.status))")
+        }
+        return code
     }
 
     private static func runConsolidate(args: [String]) -> Int32 {

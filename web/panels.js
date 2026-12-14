@@ -243,6 +243,41 @@ export function installPanels({
         link.setAttribute('aria-label', t('panel.openNamedNewTab', { name: d.name }));
         actions.append(link);
 
+        if (d.isVirtual && Boolean(hostData.consolidate) && hostData.platform === 'macos') {
+          // Desktop | Extra: converts this virtual display in place.
+          const current = d.id === 'tailremote-session' ? 'desktop' : 'extra';
+          const kinds = el('div', null, 'segmented virtualType');
+          for (const [type, label, title] of [
+            ['desktop', t('panel.typeDesktop'), t('panel.typeDesktopTitle')],
+            ['extra', t('panel.typeExtra'), t('panel.typeExtraTitle')],
+          ]) {
+            const option = el('button', label);
+            option.type = 'button';
+            option.title = title;
+            option.setAttribute('aria-pressed', type === current ? 'true' : 'false');
+            option.disabled = type === current;
+            option.onclick = async () => {
+              clearDisplayError();
+              for (const b of kinds.querySelectorAll('button')) b.disabled = true;
+              const generation = beginSelection();
+              closePanel();
+              try {
+                await api('/api/virtual-type', 'POST', { type });
+                const refreshed = await api('/api/status');
+                if (!isSelectionCurrent(generation)) return;
+                setHost(refreshed);
+                const converted = refreshed.displays.find((item) => item.isVirtual);
+                if (converted) await selectDisplay(converted, true, generation, false);
+              } catch (error) {
+                if (!isSelectionCurrent(generation)) return;
+                if (showToast) showToast(error.message, 5000);
+                else showDisplayError(error.message);
+              }
+            };
+            kinds.append(option);
+          }
+          actions.append(kinds);
+        }
         if (d.isVirtual) {
           const remove = el('button', '×', 'rowIconBtn danger');
           remove.type = 'button';
@@ -280,9 +315,10 @@ export function installPanels({
       }
 
       const offersDesktop = Boolean(hostData.consolidate) && hostData.platform === 'macos';
-      if (offersDesktop && hostData.virtualDisplays !== false && !(hostData.displays || []).some((d) => d.isVirtual)) {
-        // Virtual desktop: the Mac's displays go off and every window moves onto one sized for this screen.
-        const desktop = el('button', t('panel.addVirtualDesktop'), 'addVirtualRow');
+      const addsDesktop = offersDesktop && hostData.consolidate.type !== 'extra';
+      if (addsDesktop && hostData.virtualDisplays !== false && !(hostData.displays || []).some((d) => d.isVirtual)) {
+        // Adds the virtual desktop (the last type used); the row's Desktop | Extra switch converts it.
+        const desktop = el('button', t('panel.addVirtualRow'), 'addVirtualRow');
         desktop.type = 'button';
         desktop.title = t('panel.addVirtualDesktopTitle');
         desktop.disabled = creatingVirtualDisplay;
@@ -310,8 +346,8 @@ export function installPanels({
         };
         nodes.push(desktop);
       }
-      if (hostData.virtualDisplays !== false && !(hostData.displays || []).some((d) => d.isVirtual)) {
-        const add = el('button', t(offersDesktop ? 'panel.addExtraDisplay' : 'panel.addVirtualRow'), 'addVirtualRow');
+      if (!addsDesktop && hostData.virtualDisplays !== false && !(hostData.displays || []).some((d) => d.isVirtual)) {
+        const add = el('button', t('panel.addVirtualRow'), 'addVirtualRow');
         add.type = 'button';
         add.title = t(offersDesktop ? 'panel.addExtraDisplayTitle' : 'panel.addVirtualTitle');
         add.disabled = creatingVirtualDisplay;

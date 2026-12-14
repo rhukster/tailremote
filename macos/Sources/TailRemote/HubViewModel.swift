@@ -491,7 +491,10 @@ final class HubViewModel {
                 else { try await SMAppService.mainApp.unregister() }
             } catch {
                 NSLog("TailRemote login item: %@", error.localizedDescription)
+                ForkLog.write("login item \(enabled ? "register" : "unregister") failed: \(error)")
             }
+            // Switched off in Login Items (e.g. after the app's signature changed): macOS won't prompt again.
+            if enabled, SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
             self.refreshLocal()
         }
     }
@@ -503,7 +506,9 @@ final class HubViewModel {
                 try PrivilegedDaemonService.setEnabled(enabled)
             } catch {
                 NSLog("TailRemote daemon: %@", error.localizedDescription)
+                ForkLog.write("remote unlock daemon \(enabled ? "register" : "unregister") failed: \(error)")
             }
+            if enabled, PrivilegedDaemonService.service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
             self.refreshLocal()
         }
     }
