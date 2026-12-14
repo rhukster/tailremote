@@ -138,6 +138,12 @@ final class PlatformDisplays {
         try save(next)
     }
 
+    func setConsolidateEnabled(_ enabled: Bool) throws {
+        var root = SettingsStore.readDictionary(from: file)
+        root[Self.consolidateSettingKey] = enabled
+        try SettingsStore.writeDictionary(root, to: file)
+    }
+
     var consolidateEnabled: Bool {
         SettingsStore.readDictionary(from: file)[Self.consolidateSettingKey] as? Bool == true
     }
@@ -703,7 +709,11 @@ final class PlatformDisplays {
         } else if sessionModeAvailable && monitor == nil {
             rows.insert(sessionRow(), at: 0)
         }
-        if isConsolidated || (sessionModeAvailable && monitor == nil) {
+        if isConsolidated && !consolidateEnabled {
+            // Turned off mid-session: the display that was main before the session is the way back.
+            let mainKey = consolidated.values.first { $0.origin == .zero }?.key
+            for i in rows.indices { rows[i]["primary"] = rows[i]["id"] as? String == mainKey }
+        } else if isConsolidated || (sessionModeAvailable && monitor == nil) {
             // The session display is the default choice for a new viewer.
             for i in rows.indices { rows[i]["primary"] = rows[i]["id"] as? String == Self.sessionDisplayID }
         }

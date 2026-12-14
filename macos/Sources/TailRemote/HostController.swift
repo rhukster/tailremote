@@ -463,6 +463,23 @@ final class HostController {
                 } else {
                     throw PlatformError("Expected clipboard text, html, or files.", status: 400)
                 }
+            case ("POST", "/api/consolidate"):
+                // The viewer's "+ Virtual desktop" row turns this on; the × on TailRemote Display turns it off.
+                let v = try JSONObject.decode(req.body)
+                guard let enabled = JSONObject.bool(v, "enabled") else {
+                    throw PlatformError("Supply enabled.", status: 400)
+                }
+                if enabled, displays.resolve("virtual") != nil, !displays.sessionModeAvailable, !displays.isConsolidated {
+                    throw PlatformError("Remove the extra virtual display first.", status: 409)
+                }
+                try displays.setConsolidateEnabled(enabled)
+                ForkLog.write("virtual desktop turned \(enabled ? "on" : "off") from the viewer")
+                response = ["enabled": displays.consolidateEnabled]
+            case ("DELETE", "/api/displays/\(PlatformDisplays.sessionDisplayID)"):
+                // The viewer then switches to a physical display, which restores the Mac's displays.
+                try displays.setConsolidateEnabled(false)
+                ForkLog.write("virtual desktop turned off from the viewer")
+                response = [:] as [String: String]
             case ("POST", "/api/displays"):
                 let v = try JSONObject.decode(req.body)
                 guard let width = JSONObject.int(v, "width"),
