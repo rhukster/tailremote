@@ -243,11 +243,47 @@ export function installPanels({
         link.setAttribute('aria-label', t('panel.openNamedNewTab', { name: d.name }));
         actions.append(link);
 
+        if (d.isVirtual && Boolean(hostData.consolidate) && hostData.platform === 'macos') {
+          // Desktop | Extra: converts this virtual display in place.
+          const current = d.id === 'tailremote-session' ? 'desktop' : 'extra';
+          const kinds = el('div', null, 'segmented virtualType');
+          for (const [type, label, title] of [
+            ['desktop', t('panel.typeDesktop'), t('panel.typeDesktopTitle')],
+            ['extra', t('panel.typeExtra'), t('panel.typeExtraTitle')],
+          ]) {
+            const option = el('button', label);
+            option.type = 'button';
+            option.title = title;
+            option.setAttribute('aria-pressed', type === current ? 'true' : 'false');
+            option.disabled = type === current;
+            option.onclick = async () => {
+              clearDisplayError();
+              for (const b of kinds.querySelectorAll('button')) b.disabled = true;
+              const generation = beginSelection();
+              closePanel();
+              try {
+                await api('/api/virtual-type', 'POST', { type });
+                const refreshed = await api('/api/status');
+                if (!isSelectionCurrent(generation)) return;
+                setHost(refreshed);
+                const converted = refreshed.displays.find((item) => item.isVirtual);
+                if (converted) await selectDisplay(converted, true, generation, false);
+              } catch (error) {
+                if (!isSelectionCurrent(generation)) return;
+                if (showToast) showToast(error.message, 5000);
+                else showDisplayError(error.message);
+              }
+            };
+            kinds.append(option);
+          }
+          actions.append(kinds);
+        }
         if (d.isVirtual) {
           const remove = el('button', '×', 'rowIconBtn danger');
           remove.type = 'button';
-          remove.title = t('panel.removeVirtual');
-          remove.setAttribute('aria-label', t('panel.removeVirtual'));
+          const removeLabel = d.id === 'tailremote-session' ? t('panel.removeVirtualDesktop') : t('panel.removeVirtual');
+          remove.title = removeLabel;
+          remove.setAttribute('aria-label', removeLabel);
           remove.onclick = async () => {
             clearDisplayError();
             remove.disabled = true;
@@ -278,10 +314,42 @@ export function installPanels({
         nodes.push(row);
       }
 
-      if (hostData.virtualDisplays !== false && !(hostData.displays || []).some((d) => d.isVirtual)) {
+      const offersDesktop = Boolean(hostData.consolidate) && hostData.platform === 'macos';
+      const addsDesktop = offersDesktop && hostData.consolidate.type !== 'extra';
+      if (addsDesktop && hostData.virtualDisplays !== false && !(hostData.displays || []).some((d) => d.isVirtual)) {
+        // Adds the virtual desktop (the last type used); the row's Desktop | Extra switch converts it.
+        const desktop = el('button', t('panel.addVirtualRow'), 'addVirtualRow');
+        desktop.type = 'button';
+        desktop.title = t('panel.addVirtualDesktopTitle');
+        desktop.disabled = creatingVirtualDisplay;
+        desktop.onclick = async () => {
+          if (creatingVirtualDisplay) return;
+          clearDisplayError();
+          creatingVirtualDisplay = true;
+          desktop.disabled = true;
+          const creationGeneration = beginSelection();
+          closePanel();
+          try {
+            await api('/api/consolidate', 'POST', { enabled: true });
+            const refreshed = await api('/api/status');
+            if (!isSelectionCurrent(creationGeneration)) return;
+            setHost(refreshed);
+            const entry = refreshed.displays.find((item) => item.id === 'tailremote-session');
+            if (entry) await selectDisplay(entry, true, creationGeneration);
+          } catch (error) {
+            if (!isSelectionCurrent(creationGeneration)) return;
+            if (showToast) showToast(error.message, 5000);
+            else showDisplayError(error.message);
+          } finally {
+            creatingVirtualDisplay = false;
+          }
+        };
+        nodes.push(desktop);
+      }
+      if (!addsDesktop && hostData.virtualDisplays !== false && !(hostData.displays || []).some((d) => d.isVirtual)) {
         const add = el('button', t('panel.addVirtualRow'), 'addVirtualRow');
         add.type = 'button';
-        add.title = t('panel.addVirtualTitle');
+        add.title = t(offersDesktop ? 'panel.addExtraDisplayTitle' : 'panel.addVirtualTitle');
         add.disabled = creatingVirtualDisplay;
         add.onclick = async () => {
           if (creatingVirtualDisplay) return;
@@ -311,8 +379,7 @@ export function installPanels({
           } finally {
             creatingVirtualDisplay = false;
             if (driverHintTimer) clearTimeout(driverHintTimer);
-            const activeAdd = content.querySelector('.addVirtualRow');
-            if (activeAdd) activeAdd.disabled = false;
+            for (const activeAdd of content.querySelectorAll('.addVirtualRow')) activeAdd.disabled = false;
           }
         };
         nodes.push(add);

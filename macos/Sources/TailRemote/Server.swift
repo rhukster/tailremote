@@ -535,6 +535,28 @@ actor HostHTTPServer {
         }
     }
 
+    /// The page inlines the host status to save a round trip, but while the host is busy (setting
+    /// up or restoring displays) that would leave a blank tab. Past the deadline the page is sent
+    /// without it and fetches the status itself behind its connection spinner.
+    private static func firstWithin(_ deadline: Duration, _ work: @escaping @Sendable () async -> HostResponse?) async -> HostResponse? {
+        final class Once: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+        }
+        let once = Once()
+        return await withCheckedContinuation { continuation in
+            Task {
+                let value = await work()
+                if once.claim() { continuation.resume(returning: value) }
+            }
+            Task {
+                try? await Task.sleep(for: deadline)
+                if once.claim() { continuation.resume(returning: nil) }
+            }
+        }
+    }
+
     private static func inlineStatusHTML(_ body: Data, statusJSON: Data) -> Data? {
         guard let html = String(data: body, encoding: .utf8),
               let range = html.range(of: "<script"),
@@ -603,16 +625,18 @@ actor HostHTTPServer {
         let url = webRoot.appendingPathComponent(resource.file)
         if let body = try? await HTTPFileIO.run({ try Data(contentsOf: url) }) {
             if resource.file == "index.html", request.method == "GET", inlineStatus,
-               let statusResp = try? await handler(HostRequest(
-                   method: "GET",
-                   path: "/api/status",
-                   body: Data(),
-                   local: local,
-                   direct: direct,
-                   directToken: direct ? directConfig.token : nil,
-                   clientIP: clientIP,
-                   hostHeader: hostHeader
-               )),
+               let statusResp = await Self.firstWithin(.milliseconds(400), { [handler, directConfig] in
+                   try? await handler(HostRequest(
+                       method: "GET",
+                       path: "/api/status",
+                       body: Data(),
+                       local: local,
+                       direct: direct,
+                       directToken: direct ? directConfig.token : nil,
+                       clientIP: clientIP,
+                       hostHeader: hostHeader
+                   ))
+               }),
                statusResp.status == 200,
                let inlined = Self.inlineStatusHTML(body, statusJSON: statusResp.body) {
                 return HostResponse(status: 200, type: resource.mime, body: inlined, extraHeaders: ["Cache-Control": "no-store"])

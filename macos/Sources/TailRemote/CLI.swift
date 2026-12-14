@@ -1,11 +1,12 @@
 import AppKit
 import Foundation
+import ServiceManagement
 
 /// Agent- and script-friendly CLI entrypoint embedded inside the TailRemote binary.
 /// Invoked when the executable receives a known subcommand (e.g. `tailremote status`).
 enum TailRemoteCLI {
     private static let subcommands = [
-        "start", "stop", "url", "status", "update", "display", "direct", "wake", "help", "--help", "-h"
+        "start", "stop", "url", "status", "update", "display", "direct", "consolidate", "services", "wake", "help", "--help", "-h"
     ]
 
     static func shouldHandle(_ args: [String]) -> Bool {
@@ -55,6 +56,10 @@ enum TailRemoteCLI {
             code = runDisplay(args: rest)
         case "direct":
             code = runDirect(args: rest)
+        case "consolidate":
+            code = runConsolidate(args: rest)
+        case "services":
+            code = runServices(args: rest)
         case "wake":
             code = runWake(args: rest)
         default:
@@ -81,6 +86,16 @@ enum TailRemoteCLI {
           tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener
           tailremote direct off              Disable Direct Network listener
           tailremote direct rotate-token     Generate a new Direct Network access token
+          tailremote services [register|unregister]
+                                             Launch at login / remote unlock status; re-registering
+                                             fixes them after the app's signature changes
+          tailremote consolidate on [--width W --height H [--hidpi]] | off
+                                             The display menu offers TailRemote Display (default):
+                                             a virtual desktop sized to the viewer's screen with
+                                             every window on it and the Mac's own displays off,
+                                             or the physical displays. Escape at the Mac takes it
+                                             back. --width/--height set the size for viewers
+                                             that don't send their screen size
           tailremote wake <peer|mac>         Send Wake-on-LAN packet to an offline peer or MAC
           tailremote --help                  Show this help message
 
@@ -285,6 +300,59 @@ enum TailRemoteCLI {
         default:
             return fail("Unknown display subcommand: \(action)")
         }
+    }
+
+    /// `tailremote services [register|unregister]`: login item and Lock Screen daemon status, with real errors.
+    private static func runServices(args: [String]) -> Int32 {
+        func name(_ s: SMAppService.Status) -> String {
+            switch s {
+            case .notRegistered: return "not registered"
+            case .enabled: return "enabled"
+            case .requiresApproval: return "requires approval (System Settings > General > Login Items)"
+            case .notFound: return "not found"
+            @unknown default: return "unknown (\(s.rawValue))"
+            }
+        }
+        let services: [(String, SMAppService)] = [
+            ("Launch at login", .mainApp),
+            ("Remote unlock daemon", .daemon(plistName: "com.reddawn.tailremote.daemon.plist")),
+        ]
+        var code: Int32 = 0
+        for (label, service) in services {
+            if let action = args.first {
+                do {
+                    if action == "register" { try service.register() }
+                    else if action == "unregister" { try service.unregister() }
+                } catch {
+                    let ns = error as NSError
+                    print("\(label): \(action) failed: \(ns.domain) \(ns.code) \(ns.localizedDescription)")
+                    code = 1
+                }
+            }
+            print("\(label): \(name(service.status))")
+        }
+        return code
+    }
+
+    private static func runConsolidate(args: [String]) -> Int32 {
+        guard let action = args.first, action == "on" || action == "off" else {
+            return fail("Usage: tailremote consolidate on [--width W --height H [--hidpi]] | off")
+        }
+        // The host reads this setting when each session starts, so no restart is needed.
+        var root = SettingsStore.readDictionary()
+        root[PlatformDisplays.consolidateSettingKey] = action == "on"
+        if action == "on", let width = intFlag("--width", in: args), let height = intFlag("--height", in: args) {
+            root[PlatformDisplays.consolidateSizeKey] = ["width": width, "height": height, "hiDPI": args.contains("--hidpi")]
+        }
+        do {
+            try SettingsStore.writeDictionary(root)
+        } catch {
+            return fail(error.localizedDescription)
+        }
+        out(action == "on"
+            ? "Consolidate: on. Each session gets its own virtual display with every window on it, removed again when the last viewer leaves."
+            : "Consolidate: off.")
+        return 0
     }
 
     private static func runDirect(args: [String]) -> Int32 {
@@ -509,6 +577,11 @@ enum TailRemoteCLI {
             out("Displays: none")
         } else {
             printSection("Displays:", displays.map(formatDisplayLine))
+        }
+        if let consolidate = status["consolidate"] as? [String: Any], consolidate["enabled"] as? Bool == true {
+            let state = consolidate["active"] as? Bool == true ? " (active)"
+                : consolidate["suspended"] as? Bool == true ? " (suspended: taken back at the Mac)" : ""
+            out("Consolidate: on\(state)")
         }
         let sessions = status["sessions"] as? [[String: Any]] ?? []
         let connections = status["connections"] as? Int ?? 0

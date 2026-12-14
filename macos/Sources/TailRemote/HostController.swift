@@ -31,6 +31,8 @@ final class HostController {
         engine.onAllSessionsClosed = { [weak self] in
             self?.scheduleDisplayRestore()
         }
+        LocalInputGuard.shared.start()
+        LocalInputGuard.shared.onEscape = { [weak self] in self?.localTakeover() }
         engine.onSessionCountChanged = { [weak self] count in
             self?.transfer.setWatching(count > 0)
         }
@@ -46,12 +48,32 @@ final class HostController {
         return engine
     }()
 
+    /// Escape at the Mac: end the remote session and give the person there their displays back.
+    private func localTakeover() {
+        guard displays.isConsolidated, !displays.consolidationSuspended else { return }
+        displays.noteLocalTakeover()
+        ForkLog.write("local takeover: Escape pressed at the Mac")
+        restoreTask?.cancel()
+        media.closeAll(reason: "taken back at the Mac")
+        restoreTask?.cancel()
+        restoreTask = Task { [weak self] in
+            guard let self else { return }
+            await self.displays.releaseConsolidation()
+            self.displays.removeSessionVirtual()
+            await self.displays.restorePhysicalModes()
+            LocalInputGuard.speak("Remote session ended.")
+        }
+    }
+
     private func scheduleDisplayRestore() {
         restoreTask?.cancel()
         restoreTask = Task { [weak self] in
             // Virtual display teardown grace period.
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled, let self, self.media.sessionCount == 0 else { return }
+            await self.displays.releaseConsolidation()
+            guard !Task.isCancelled, self.media.sessionCount == 0 else { return }
+            self.displays.removeSessionVirtual()
             await self.displays.restorePhysicalModes()
         }
     }
@@ -161,6 +183,8 @@ final class HostController {
                     "launchAtLogin": SMAppService.mainApp.status == .enabled,
                     "connections": media.sessionCount, "sessions": await media.sessionSummaries(),
                     "displays": displays.list(),
+                    "consolidate": ["enabled": displays.consolidateEnabled, "active": displays.isConsolidated, "suspended": displays.consolidationSuspended,
+                                    "type": displays.preferredVirtualType],
                     "codecs": media.supportedCodecs, "localSettings": req.local,
                     "update": AppUpdater.shared.remoteStatusPayload(),
                     "direct": directStatusPayload(includeToken: req.local),
@@ -244,6 +268,11 @@ final class HostController {
                           let audio = JSONObject.bool(o, "audio") else {
                         throw PlatformError("Invalid offer payload.", status: 400)
                     }
+                    if displayID == PlatformDisplays.sessionDisplayID && displays.sessionModeAvailable {
+                        // A reconnect inside the restore grace period keeps the consolidated desktop.
+                        restoreTask?.cancel()
+                        await displays.consolidate()
+                    }
                     guard let display = displays.resolve(displayID) else {
                         throw PlatformError("This display is unavailable.", status: 404)
                     }
@@ -296,6 +325,15 @@ final class HostController {
                         switchDirection: switchDirection, trace: trace
                     )
                     response = ["sessionID": result.sessionID, "sdp": result.sdp]
+                    let gotMainInstead = displayID == PlatformDisplays.sessionDisplayID && !displays.isConsolidated
+                    if displays.isConsolidatedAlias(displayID) || displays.isRemovedSessionVirtual(displayID) || gotMainInstead {
+                        // The viewer asked for a display that is off or gone and got another one;
+                        // have it re-read the display list so its display menu shows the right name.
+                        Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(3))
+                            self?.media.broadcast("display-configuration-changed")
+                        }
+                    }
                 } catch {
                     media.lastSessionError = error.localizedDescription
                     throw error
@@ -315,22 +353,42 @@ final class HostController {
                     }
                     response = ["sdp": answer]
                 } else if action == "stream" || action == "display" {
-                    let targetDisplay: CGDirectDisplayID?
-                    if action == "display" {
-                        guard let requested = try JSONObject.optString(body, "displayId"),
-                              let resolved = displays.resolve(requested) else {
-                            throw PlatformError("Display not found.", status: 404)
-                        }
-                        targetDisplay = resolved
-                    } else {
-                        targetDisplay = nil
-                    }
                     let maxBitrateMbps = try JSONObject.optInt(body, "maxBitrateMbps")
                     let updateBitrate = try JSONObject.optBool(body, "updateBitrate") == true
                     let fps = try JSONObject.optInt(body, "fps")
                     let showCursor = try JSONObject.optBool(body, "showCursor")
                     if let fps, !Self.supportedFrameRates.contains(fps) {
                         throw PlatformError("Unsupported frame rate.", status: 400)
+                    }
+                    let targetDisplay: CGDirectDisplayID?
+                    var leftSessionDisplay: CGDirectDisplayID?
+                    if action == "display" {
+                        guard let requested = try JSONObject.optString(body, "displayId") else {
+                            throw PlatformError("Display not found.", status: 404)
+                        }
+                        if requested == PlatformDisplays.sessionDisplayID && displays.sessionModeAvailable && !displays.isConsolidated {
+                            // Physical -> virtual desktop: move the stream onto the new session display
+                            // before the physical displays go off, so the capture survives.
+                            restoreTask?.cancel()
+                            await displays.consolidate { [weak self] vid in
+                                _ = try? await self?.media.switchDisplay(
+                                    sessionID: sessionID, displayID: vid, maxBitrateMbps: maxBitrateMbps,
+                                    updateBitrate: updateBitrate, fps: fps, showCursor: showCursor)
+                            }
+                            ForkLog.write("session \(sessionID.prefix(8)) switched to the virtual desktop")
+                        } else if displays.isConsolidated && displays.isConsolidatedAlias(requested) {
+                            // Virtual desktop -> physical display: turn the displays back on first; the
+                            // session display goes once nothing streams from it.
+                            leftSessionDisplay = displays.resolve(PlatformDisplays.sessionDisplayID)
+                            await displays.releaseConsolidation()
+                            ForkLog.write("session \(sessionID.prefix(8)) switched to physical display \(requested)")
+                        }
+                        guard let resolved = displays.resolve(requested) else {
+                            throw PlatformError("Display not found.", status: 404)
+                        }
+                        targetDisplay = resolved
+                    } else {
+                        targetDisplay = nil
                     }
                     let ok: Bool
                     if let targetDisplay {
@@ -346,6 +404,9 @@ final class HostController {
                         )
                     }
                     guard ok else { throw PlatformError("Session closed.", status: 404) }
+                    if let leftSessionDisplay, !media.isShowing(displayID: leftSessionDisplay) {
+                        displays.removeSessionVirtual()
+                    }
                     response = [:] as [String: String]
                 } else {
                     throw PlatformError("Unknown endpoint.", status: 404)
@@ -357,7 +418,7 @@ final class HostController {
                 }
                 response = stats
             case ("DELETE", let p) where p.hasPrefix("/api/sessions/"):
-                media.close(sessionID: String(p.dropFirst("/api/sessions/".count)))
+                media.close(sessionID: String(p.dropFirst("/api/sessions/".count)), reason: "viewer closed it")
                 response = [:] as [String: String]
             case ("GET", "/api/drop-target"), ("POST", "/api/drop-target"):
                 let x: Double?, y: Double?, displayParam: String?
@@ -403,6 +464,53 @@ final class HostController {
                 } else {
                     throw PlatformError("Expected clipboard text, html, or files.", status: 400)
                 }
+            case ("POST", "/api/virtual-type"):
+                // The Desktop | Extra switch on the virtual display's row converts it in place.
+                let v = try JSONObject.decode(req.body)
+                guard let type = v["type"] as? String, type == "desktop" || type == "extra" else {
+                    throw PlatformError("Supply type: desktop or extra.", status: 400)
+                }
+                switch (displays.currentVirtualType, type) {
+                case ("desktop", "extra"):
+                    try displays.setConsolidateEnabled(false)
+                    restoreTask?.cancel()
+                    if displays.isConsolidated { await displays.releaseConsolidation() }
+                    try displays.makeVirtualPermanent()
+                case ("extra", "desktop"):
+                    guard !displays.consolidationSuspended else {
+                        throw PlatformError("The Mac was just taken back locally; try again in a few minutes.", status: 409)
+                    }
+                    try displays.makeVirtualSession()
+                    try displays.setConsolidateEnabled(true)
+                    restoreTask?.cancel()
+                    if media.sessionCount > 0 {
+                        // Streams on a physical display move to the virtual one before those go off.
+                        _ = await displays.consolidate { [weak self] vid in await self?.media.moveAllSessions(to: vid) }
+                    } else {
+                        displays.removeSessionVirtual()
+                    }
+                default:
+                    break
+                }
+                try displays.setPreferredVirtualType(type)
+                response = ["type": type]
+            case ("POST", "/api/consolidate"):
+                // The viewer's "+ Virtual desktop" row turns this on; the × on TailRemote Display turns it off.
+                let v = try JSONObject.decode(req.body)
+                guard let enabled = JSONObject.bool(v, "enabled") else {
+                    throw PlatformError("Supply enabled.", status: 400)
+                }
+                if enabled, displays.resolve("virtual") != nil, !displays.sessionModeAvailable, !displays.isConsolidated {
+                    throw PlatformError("Remove the extra virtual display first.", status: 409)
+                }
+                try displays.setConsolidateEnabled(enabled)
+                ForkLog.write("virtual desktop turned \(enabled ? "on" : "off") from the viewer")
+                response = ["enabled": displays.consolidateEnabled]
+            case ("DELETE", "/api/displays/\(PlatformDisplays.sessionDisplayID)"):
+                // The viewer then switches to a physical display, which restores the Mac's displays.
+                try displays.setConsolidateEnabled(false)
+                ForkLog.write("virtual desktop turned off from the viewer")
+                response = [:] as [String: String]
             case ("POST", "/api/displays"):
                 let v = try JSONObject.decode(req.body)
                 guard let width = JSONObject.int(v, "width"),
@@ -416,6 +524,18 @@ final class HostController {
                     throw PlatformError("The virtual display is unavailable.", status: 500)
                 }
                 response = row
+            case ("POST", let p) where p.hasPrefix("/api/displays/") && p.hasSuffix("/mode")
+                    && p.split(separator: "/").count == 4 && String(p.split(separator: "/")[2]) == PlatformDisplays.sessionDisplayID
+                    && displays.resolve("virtual") == nil:
+                // The viewer matches the session display to its own screen before it exists.
+                let mode = try JSONObject.decode(req.body)
+                guard let width = try JSONObject.optInt(mode, "width"),
+                      let height = try JSONObject.optInt(mode, "height"),
+                      let hiDPI = try JSONObject.optBool(mode, "hiDPI") else {
+                    throw PlatformError("Supply width, height and hiDPI.", status: 400)
+                }
+                try displays.setSessionSize(width: width, height: height, hiDPI: hiDPI)
+                response = displays.sessionRow()
             case ("POST", let p) where p.hasPrefix("/api/displays/") && p.hasSuffix("/mode"):
                 let path = p.split(separator: "/")
                 guard path.count == 4, let id = displays.resolve(String(path[2])) else {

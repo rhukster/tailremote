@@ -2,6 +2,33 @@ import AppKit
 import ColorSync
 import VirtualDisplay
 
+/// Private CoreGraphics call (re-exported from SkyLight) that turns a display off within a
+/// display configuration, the way Screen Sharing and display utilities do.
+@_silgen_name("CGSConfigureDisplayEnabled")
+private func CGSConfigureDisplayEnabled(_ config: CGDisplayConfigRef?, _ display: CGDirectDisplayID, _ enabled: Bool) -> CGError
+
+/// Fork-only diagnostics: NSLog output from the headless host doesn't reach the unified log.
+enum ForkLog {
+    static let url = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Logs/TailRemote-fork.log")
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+
+    static func write(_ message: String) {
+        let line = "\(formatter.string(from: Date())) \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            try? handle.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+}
+
 @MainActor
 final class PlatformDisplays {
     private struct VirtualSpec {
@@ -56,6 +83,31 @@ final class PlatformDisplays {
     private var configuringVirtual = false
     private var settings = Settings()
 
+    /// A physical display turned off (or mirrored onto the virtual display) while sessions are active.
+    private struct ConsolidatedDisplay {
+        let key: String
+        let name: String
+        let origin: CGPoint
+        let mode: CGDisplayMode?
+    }
+    private var consolidated: [CGDirectDisplayID: ConsolidatedDisplay] = [:]
+    private var consolidatedVirtualOrigin = CGPoint.zero
+    nonisolated static let consolidateSettingKey = "consolidateDisplays"
+    nonisolated static let consolidateSizeKey = "consolidateDisplaySize"
+    /// True when the virtual display was created for the current session rather than by the user.
+    private var sessionVirtual = false
+    /// The display menu entry for the session's virtual desktop. It is listed (as the primary
+    /// display) even before the virtual display exists; choosing it consolidates.
+    nonisolated static let sessionDisplayID = "tailremote-session"
+    /// Size the viewer asked for (it matches its own screen) before the session display exists.
+    private var sessionSizeOverride: VirtualSpec?
+    /// When the person at the Mac pressed Escape to take it back.
+    private var localTakeoverAt: Date?
+
+    /// IDs of session displays that have since been removed. A viewer reconnecting to one of
+    /// them (after Escape at the Mac, say) gets the main display instead of an error.
+    private var removedSessionVirtualIDs: Set<String> = []
+
     init(settingsURL: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         file = settingsURL ?? support.appending(path: "TailRemote/settings.json")
@@ -78,6 +130,7 @@ final class PlatformDisplays {
     func setVirtual(width: Int, height: Int, hiDPI: Bool) async throws {
         let spec = VirtualSpec(width: width, height: height, hiDPI: hiDPI)
         try await apply(spec)
+        sessionVirtual = false
         var next = settings
         next.virtualDisplay = spec
         next.originalModes?["virtual"] = nil
@@ -85,14 +138,322 @@ final class PlatformDisplays {
         try save(next)
     }
 
+    nonisolated static let virtualTypeKey = "virtualDisplayType"
+
+    /// The type "+ Add virtual display" creates: "desktop" (default) or "extra".
+    var preferredVirtualType: String {
+        SettingsStore.readDictionary(from: file)[Self.virtualTypeKey] as? String == "extra" ? "extra" : "desktop"
+    }
+
+    func setPreferredVirtualType(_ type: String) throws {
+        var root = SettingsStore.readDictionary(from: file)
+        root[Self.virtualTypeKey] = type
+        try SettingsStore.writeDictionary(root, to: file)
+    }
+
+    /// The live virtual display's type, if there is one.
+    var currentVirtualType: String? {
+        monitor == nil ? nil : (sessionVirtual ? "desktop" : "extra")
+    }
+
+    /// Desktop -> extra: the session display (already released) stays as a saved, permanent display.
+    func makeVirtualPermanent() throws {
+        guard sessionVirtual, let id = monitor?.displayID, let mode = CGDisplayCopyDisplayMode(id) else { return }
+        var next = settings
+        next.virtualDisplay = VirtualSpec(width: mode.width, height: mode.height, hiDPI: mode.pixelWidth > mode.width)
+        try save(next)
+        sessionVirtual = false
+        ForkLog.write("virtual display converted to an extra display")
+    }
+
+    /// Extra -> desktop: the permanent display stops being saved and becomes the session display.
+    func makeVirtualSession() throws {
+        guard !sessionVirtual, monitor != nil else { return }
+        var next = settings
+        next.virtualDisplay = nil
+        next.originalModes?["virtual"] = nil
+        next.appliedModes?["virtual"] = nil
+        try save(next)
+        sessionVirtual = true
+        ForkLog.write("virtual display converted to the virtual desktop")
+    }
+
+    func setConsolidateEnabled(_ enabled: Bool) throws {
+        var root = SettingsStore.readDictionary(from: file)
+        root[Self.consolidateSettingKey] = enabled
+        try SettingsStore.writeDictionary(root, to: file)
+    }
+
+    var consolidateEnabled: Bool {
+        SettingsStore.readDictionary(from: file)[Self.consolidateSettingKey] as? Bool == true
+    }
+
+    var isConsolidated: Bool { !consolidated.isEmpty }
+
+    /// Consolidation stays off after a local takeover until the Mac has had no local input for
+    /// five minutes, so a viewer's automatic reconnect gets the physical displays.
+    var consolidationSuspended: Bool {
+        guard localTakeoverAt != nil else { return false }
+        if LocalInputGuard.shared.secondsSinceLocalInput > 300 {
+            localTakeoverAt = nil
+            return false
+        }
+        return true
+    }
+
+    func noteLocalTakeover() { localTakeoverAt = Date() }
+
+    /// Whether the display menu offers the session's virtual desktop. Not when a permanent
+    /// virtual display (`tailremote display add`) exists: that one works as in stock TailRemote.
+    var sessionModeAvailable: Bool {
+        consolidateEnabled && !consolidationSuspended && (monitor == nil || sessionVirtual)
+    }
+
+    func setSessionSize(width: Int, height: Int, hiDPI: Bool) throws {
+        let limit = hiDPI ? 4096 : 8192
+        guard (1...limit).contains(width), (1...limit).contains(height) else {
+            throw PlatformError("Display dimensions must be between 1 and \(limit) pixels per side.")
+        }
+        sessionSizeOverride = VirtualSpec(width: width, height: height, hiDPI: hiDPI)
+    }
+
+    /// The menu entry for the session display before it exists.
+    func sessionRow() -> [String: Any] {
+        let spec = sessionVirtualSpec
+        let scale = spec.hiDPI ? 2 : 1
+        return ["id": Self.sessionDisplayID, "name": "TailRemote Display",
+                "width": spec.width, "height": spec.height,
+                "pixelWidth": spec.width * scale, "pixelHeight": spec.height * scale, "refreshRate": 60,
+                "primary": true, "isVirtual": true, "canRestore": false]
+    }
+
+    /// The size of the display created for a session when no virtual display exists.
+    private var sessionVirtualSpec: VirtualSpec {
+        if let sessionSizeOverride { return sessionSizeOverride }
+        let dict = SettingsStore.readDictionary(from: file)[Self.consolidateSizeKey] as? [String: Any]
+        return dict.flatMap { VirtualSpec(dictionary: $0) } ?? VirtualSpec(width: 1440, height: 900, hiDPI: true)
+    }
+
+    /// Removes the virtual display if it was created for a session, as Screen Sharing does.
+    func removeSessionVirtual() {
+        guard sessionVirtual, !isConsolidated, !configuringVirtual else { return }
+        sessionVirtual = false
+        if let id = monitor?.displayID, let key = stableID(id) { removedSessionVirtualIDs.insert(key) }
+        monitor = nil
+        ForkLog.write("session virtual display removed")
+    }
+
+    /// Turns every physical display off so the virtual display is the only one left, and macOS
+    /// gathers all windows there (as Screen Sharing does). Mirroring is the fallback, but there
+    /// the Dock sizes itself to the largest display in the mirror set and ends up off screen.
+    /// `.forAppOnly` makes WindowServer revert the change if TailRemote exits or crashes.
+    @discardableResult
+    func consolidate(beforeDisplaysOff: ((CGDirectDisplayID) async -> Void)? = nil) async -> Bool {
+        // A release still in flight would undo this one as soon as it finishes.
+        while releasing { try? await Task.sleep(for: .milliseconds(100)) }
+        if isConsolidated {
+            ForkLog.write("consolidate: already active")
+            return true
+        }
+        guard consolidateEnabled, !configuringVirtual else {
+            ForkLog.write("consolidate: skipped (enabled=\(consolidateEnabled), configuring=\(configuringVirtual))")
+            return false
+        }
+        // Reconfiguring displays that are still waking leaves powerd thinking the display is
+        // off, and it turns everything off ten seconds later, which stops the capture.
+        await wakeDisplays()
+        if monitor == nil {
+            // No virtual display yet: create one for this session only (it isn't saved).
+            let spec = sessionVirtualSpec
+            do {
+                try await apply(spec)
+                sessionVirtual = true
+                if let id = monitor?.displayID, let key = stableID(id) { removedSessionVirtualIDs.remove(key) }
+                ForkLog.write("consolidate: created session virtual display \(spec.width)x\(spec.height)\(spec.hiDPI ? " HiDPI" : "")")
+            } catch {
+                ForkLog.write("consolidate: could not create virtual display: \(error.localizedDescription)")
+                return false
+            }
+        }
+        guard let vid = monitor?.displayID else { return false }
+        let physical = NSScreen.screens.compactMap(\.platformDisplayID).filter { $0 != vid }
+        guard !physical.isEmpty else {
+            ForkLog.write("consolidate: no physical displays")
+            return false
+        }
+        var saved: [CGDirectDisplayID: ConsolidatedDisplay] = [:]
+        for pid in physical {
+            let name = NSScreen.screens.first { $0.platformDisplayID == pid }?.localizedName ?? "Display"
+            saved[pid] = ConsolidatedDisplay(key: stableID(pid) ?? "", name: name, origin: CGDisplayBounds(pid).origin,
+                                             mode: CGDisplayCopyDisplayMode(pid))
+        }
+        let virtualOrigin = CGDisplayBounds(vid).origin
+        await beforeDisplaysOff?(vid)
+        guard configureConsolidation(vid: vid, physical: physical, disable: true)
+                || configureConsolidation(vid: vid, physical: physical, disable: false) else { return false }
+        consolidated = saved
+        consolidatedVirtualOrigin = virtualOrigin
+        ForkLog.write("consolidate: \(physical.count) displays \(physical) onto virtual \(vid)")
+        startKeepAwake()
+        LocalInputGuard.shared.block()
+        // Let WindowServer move the windows before capture starts.
+        try? await Task.sleep(for: .milliseconds(500))
+        // Displays vanishing makes Universal Control grab this Mac's keyboard and clicks, which
+        // would also stop Escape from reaching the local input guard.
+        LocalInputGuard.resetUniversalControl()
+        return true
+    }
+
+    private func configureConsolidation(vid: CGDirectDisplayID, physical: [CGDirectDisplayID], disable: Bool) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+        // The display at the global origin carries the menu bar and Dock.
+        CGConfigureDisplayOrigin(config, vid, 0, 0)
+        for pid in physical {
+            if disable {
+                let err = CGSConfigureDisplayEnabled(config, pid, false)
+                if err != .success {
+                    ForkLog.write("consolidate: could not turn off display \(pid) (\(err.rawValue))")
+                    CGCancelDisplayConfiguration(config)
+                    return false
+                }
+            } else {
+                CGConfigureDisplayMirrorOfDisplay(config, pid, vid)
+            }
+        }
+        let result = CGCompleteDisplayConfiguration(config, .forAppOnly)
+        if result != .success {
+            ForkLog.write("consolidate: \(disable ? "off" : "mirror") failed (\(result.rawValue))")
+        }
+        return result == .success
+    }
+
+    /// Undoes `consolidate()`: turns the physical displays back on (or un-mirrors them) and puts
+    /// their origins and modes back, so macOS returns the windows to the displays they came from.
+    /// With no session left the displays may already be asleep, and a configuration sent then is
+    /// dropped, so this wakes them first and checks that they really came back.
+    func releaseConsolidation() async {
+        guard isConsolidated, !releasing else { return }
+        releasing = true
+        defer { releasing = false }
+        // The person at the Mac gets the keyboard back as soon as the displays start coming back.
+        LocalInputGuard.shared.unblock()
+        let saved = consolidated
+        // Step 1: turn the displays back on, on their own. Moving or un-mirroring a display that
+        // is still off makes WindowServer reject the whole configuration (kCGErrorFailure).
+        for attempt in 1...6 {
+            await wakeDisplays()
+            let off = saved.keys.filter { !activeDisplays().contains($0) }
+            if off.isEmpty { break }
+            // App-only first, so a crash still reverts it; per-session if WindowServer refuses that.
+            let option: CGConfigureOption = attempt <= 2 ? .forAppOnly : .forSession
+            var config: CGDisplayConfigRef?
+            guard CGBeginDisplayConfiguration(&config) == .success else { return }
+            for pid in off { _ = CGSConfigureDisplayEnabled(config, pid, true) }
+            let result = CGCompleteDisplayConfiguration(config, option)
+            try? await Task.sleep(for: .milliseconds(1500))
+            let still = saved.keys.filter { !activeDisplays().contains($0) }
+            ForkLog.write("release: enable attempt \(attempt) (\(option == .forAppOnly ? "app" : "session")) result \(result.rawValue), still off \(still)")
+            if still.isEmpty { break }
+            if attempt == 6 {
+                ForkLog.write("release: gave up, displays \(still) still off")
+                return
+            }
+        }
+        // Step 2: un-mirror (mirroring fallback) and put every display back where it was.
+        var config: CGDisplayConfigRef?
+        if CGBeginDisplayConfiguration(&config) == .success {
+            for (pid, display) in saved {
+                if CGDisplayMirrorsDisplay(pid) != kCGNullDirectDisplay {
+                    CGConfigureDisplayMirrorOfDisplay(config, pid, kCGNullDirectDisplay)
+                }
+                CGConfigureDisplayOrigin(config, pid, Int32(display.origin.x), Int32(display.origin.y))
+            }
+            if let vid = monitor?.displayID {
+                CGConfigureDisplayOrigin(config, vid, Int32(consolidatedVirtualOrigin.x), Int32(consolidatedVirtualOrigin.y))
+            }
+            let result = CGCompleteDisplayConfiguration(config, .forAppOnly)
+            ForkLog.write("release: layout result \(result.rawValue)")
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        stopKeepAwake()
+        consolidated = [:]
+        var modes: [CGDirectDisplayID: CGDisplayMode] = [:]
+        for (pid, display) in saved {
+            if let mode = display.mode { modes[pid] = mode }
+        }
+        restoreSavedModes(modes)
+        ForkLog.write("release: done")
+        LocalInputGuard.resetUniversalControl()
+    }
+
+    private var keepAwakeTask: Task<Void, Never>?
+    private var releasing = false
+
+    /// With only the virtual display on, powerd doesn't count it as a lit display and turns the
+    /// display off despite the session's display-sleep assertion. Regular user activity keeps it on.
+    private func startKeepAwake() {
+        keepAwakeTask?.cancel()
+        keepAwakeTask = Task { @MainActor in
+            while !Task.isCancelled {
+                PlatformPower.wakeDisplay()
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+
+    private func stopKeepAwake() {
+        keepAwakeTask?.cancel()
+        keepAwakeTask = nil
+    }
+
+    /// Wakes the displays and waits (up to about 3 seconds) until the main display is awake.
+    private func wakeDisplays() async {
+        PlatformPower.wakeDisplay()
+        for _ in 0..<30 {
+            if CGDisplayIsAsleep(CGMainDisplayID()) == 0 && CGDisplayIsActive(CGMainDisplayID()) != 0 { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+    }
+
+    private func activeDisplays() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    /// True when `id` names a physical display that currently stands in for the virtual display.
+    func isConsolidatedAlias(_ id: String) -> Bool {
+        consolidated.values.contains { $0.key == id }
+    }
+
+    /// True when `id` names a session display that no longer exists (it resolves to the main display).
+    func isRemovedSessionVirtual(_ id: String) -> Bool {
+        removedSessionVirtualIDs.contains(id) && !NSScreen.screens.contains { $0.platformDisplayID.flatMap(stableID) == id }
+    }
+
+    /// True when the virtual display mirrors something, or something other than a
+    /// consolidated physical display mirrors it.
+    private func needsExtend(_ id: CGDirectDisplayID) -> Bool {
+        if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { return true }
+        return onlineDisplays().contains { CGDisplayMirrorsDisplay($0) == id && consolidated[$0] == nil }
+    }
+
     func removeVirtual() throws {
         guard !configuringVirtual else { throw PlatformError("A virtual display change is in progress.", status: 409) }
+        guard !isConsolidated else {
+            throw PlatformError("The virtual display holds the consolidated desktop during a session.", status: 409)
+        }
         var next = settings
         next.virtualDisplay = nil
         next.originalModes?["virtual"] = nil
         next.appliedModes?["virtual"] = nil
         try save(next)
         monitor = nil
+        sessionVirtual = false
     }
 
     @inline(never)
@@ -130,7 +491,7 @@ final class PlatformDisplays {
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success else { throw PlatformError("Cannot configure displays.") }
         // A mirrored secondary is online but absent from NSScreen.screens.
-        for other in onlineDisplays() where CGDisplayMirrorsDisplay(other) == id {
+        for other in onlineDisplays() where CGDisplayMirrorsDisplay(other) == id && consolidated[other] == nil {
             CGConfigureDisplayMirrorOfDisplay(config, other, kCGNullDirectDisplay)
             if let position = bounds[other]?.origin {
                 CGConfigureDisplayOrigin(config, other, Int32(position.x), Int32(position.y))
@@ -164,13 +525,13 @@ final class PlatformDisplays {
         var mode = try await publishedMode(for: spec, on: id)
         // WindowServer can restore a saved mirror relationship when the mode appears,
         // which causes CGDisplaySetDisplayMode to fail until un-mirrored.
-        if CGDisplayIsInMirrorSet(id) != 0 { try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds) }
+        if needsExtend(id) { try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds) }
         if CGDisplayCopyDisplayMode(id)?.ioDisplayModeID != mode.ioDisplayModeID {
             var lastResult: CGError = .success
             for attempt in 0..<5 {
                 if attempt > 0 {
                     try await Task.sleep(nanoseconds: 100_000_000)
-                    if CGDisplayIsInMirrorSet(id) != 0 { try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds) }
+                    if needsExtend(id) { try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds) }
                     mode = try await publishedMode(for: spec, on: id)
                     if CGDisplayCopyDisplayMode(id)?.ioDisplayModeID == mode.ioDisplayModeID {
                         lastResult = .success
@@ -185,7 +546,7 @@ final class PlatformDisplays {
             }
         }
         // WindowServer can restore a saved mirror relationship when the mode appears.
-        if CGDisplayIsInMirrorSet(id) != 0 { try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds) }
+        if needsExtend(id) { try extendDisplay(id, origin: prepared.origin, bounds: prepared.bounds) }
         // WindowServer remembers display modes per display-set combination and can revert
         // a physical display's custom resolution when the virtual display comes online.
         restoreSavedModes(prepared.savedModes)
@@ -249,7 +610,17 @@ final class PlatformDisplays {
     func resolve(_ id: String) -> CGDirectDisplayID? {
         if id == "main" { return CGMainDisplayID() }
         if id == "virtual" { return monitor?.displayID }
-        return NSScreen.screens.compactMap(\.platformDisplayID).first { stableID($0) == id }
+        if id == Self.sessionDisplayID {
+            // Without a session display (session mode off, or taken back at the Mac) the viewer
+            // gets the main display.
+            if sessionVirtual, let vid = monitor?.displayID { return vid }
+            return CGMainDisplayID()
+        }
+        // A consolidated physical display now shows the virtual display's contents.
+        if consolidated.values.contains(where: { $0.key == id }) { return monitor?.displayID }
+        if let found = NSScreen.screens.compactMap(\.platformDisplayID).first(where: { stableID($0) == id }) { return found }
+        if removedSessionVirtualIDs.contains(id) { return CGMainDisplayID() }
+        return nil
     }
 
     func match(_ id: CGDirectDisplayID, width: Int, height: Int, hiDPI: Bool) async throws {
@@ -347,6 +718,9 @@ final class PlatformDisplays {
         ]
         if !virtual {
             info["modes"] = PlatformDisplayMode.compatibleModes(on: id, current: mode)
+        } else if sessionVirtual {
+            info["id"] = Self.sessionDisplayID
+            info["name"] = "TailRemote Display"
         }
         return info
     }
@@ -357,6 +731,31 @@ final class PlatformDisplays {
         }
         if let id = monitor?.displayID, !rows.contains(where: { $0["isVirtual"] as? Bool == true }), let pending = row(id) {
             rows.append(pending)
+        }
+        if isConsolidated {
+            // The physical displays are off but stay in the menu: choosing one leaves the
+            // virtual desktop and turns them back on.
+            for display in consolidated.values.sorted(by: { $0.origin.x < $1.origin.x })
+            where !rows.contains(where: { $0["id"] as? String == display.key }) {
+                var off: [String: Any] = ["id": display.key, "name": display.name + " (off)",
+                                          "primary": false, "isVirtual": false, "canRestore": false]
+                if let mode = display.mode {
+                    off["width"] = mode.width; off["height"] = mode.height
+                    off["pixelWidth"] = mode.pixelWidth; off["pixelHeight"] = mode.pixelHeight
+                    off["refreshRate"] = mode.refreshRate
+                }
+                rows.append(off)
+            }
+        } else if sessionModeAvailable && monitor == nil {
+            rows.insert(sessionRow(), at: 0)
+        }
+        if isConsolidated && !consolidateEnabled {
+            // Turned off mid-session: the display that was main before the session is the way back.
+            let mainKey = consolidated.values.first { $0.origin == .zero }?.key
+            for i in rows.indices { rows[i]["primary"] = rows[i]["id"] as? String == mainKey }
+        } else if isConsolidated || (sessionModeAvailable && monitor == nil) {
+            // The session display is the default choice for a new viewer.
+            for i in rows.indices { rows[i]["primary"] = rows[i]["id"] as? String == Self.sessionDisplayID }
         }
         return rows
     }

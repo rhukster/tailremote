@@ -114,12 +114,13 @@ final class MediaEngine {
             viewer: viewer,
             direct: direct
         )
-        session.didFinish = { [weak self] in Task { @MainActor in self?.close(sessionID: id) } }
+        session.didFinish = { [weak self, weak session] in Task { @MainActor in self?.close(sessionID: id, reason: session?.finishReason ?? "finished") } }
         session.didStart = { [weak self] in self?.lastSessionError = nil }
         session.didFail = { [weak self] error in self?.lastSessionError = error.localizedDescription }
         session.wireCallbacks()
 
         sessions[id] = session
+        ForkLog.write("session \(id.prefix(8)) opened on display \(displayID), \(sessions.count) total")
         updateActivity()
         do {
             // The opposite host can see this reservation before either side starts capture.
@@ -230,8 +231,24 @@ final class MediaEngine {
         return result
     }
 
-    func close(sessionID: String) {
+    func isShowing(displayID: CGDirectDisplayID) -> Bool {
+        sessions.values.contains { $0.displayID == displayID }
+    }
+
+    /// Moves every session that isn't already on `displayID` onto it, keeping its stream settings.
+    func moveAllSessions(to displayID: CGDirectDisplayID) async {
+        for (id, session) in sessions where session.displayID != displayID {
+            _ = try? await switchDisplay(sessionID: id, displayID: displayID, maxBitrateMbps: nil, updateBitrate: false, fps: nil)
+        }
+    }
+
+    func closeAll(reason: String) {
+        for id in Array(sessions.keys) { close(sessionID: id, reason: reason) }
+    }
+
+    func close(sessionID: String, reason: String = "unspecified") {
         let removed = sessions.removeValue(forKey: sessionID)
+        if removed != nil { ForkLog.write("session \(sessionID.prefix(8)) closed: \(reason), \(sessions.count) left") }
         removed?.shutdown()
         updateActivity()
         if removed != nil && sessions.isEmpty {
@@ -243,6 +260,7 @@ final class MediaEngine {
 @MainActor
 private final class ActiveSession {
     private static let pictureReady = "video-ready".data(using: .utf8)!
+    var finishReason = "capture start failed"
     private static let requestKeyframe = "request-keyframe".data(using: .utf8)!
 
     let transport: any MediaTransportSession
@@ -329,7 +347,7 @@ private final class ActiveSession {
     }
 
     func wireCallbacks() {
-        capture.didStop = { [weak self] in self?.didFinish?() }
+        capture.didStop = { [weak self] in self?.finishReason = "screen capture stopped"; self?.didFinish?() }
         let capture = self.capture
         transport.onFrameDropped = { [weak capture] in
             capture?.noteFrameDropped()
@@ -347,6 +365,7 @@ private final class ActiveSession {
             }
         }
         transport.onDisconnected = { [weak self] in
+            self?.finishReason = "transport disconnected"
             self?.didFinish?()
         }
         transport.onDataChannelMessage = { [weak self] data in
