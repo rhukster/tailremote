@@ -102,7 +102,12 @@ final class AppUpdater {
     static let shared = AppUpdater()
     static let didChangeNotification = Notification.Name("TailRemoteAppUpdaterDidChange")
 
-    static let manifestURL = URL(string: "https://updates.tailremote.com/latest.json")!
+    /// Fork builds update from the fork's own GitHub releases (`fork-release.sh` publishes `latest.json`
+    /// there). The Team ID check in `extractAndVerifyApp` means only fork-signed builds ever install.
+    static let isForkBuild = true
+    static let manifestURL = isForkBuild
+        ? URL(string: "https://github.com/rhukster/tailremote/releases/latest/download/latest.json")!
+        : URL(string: "https://updates.tailremote.com/latest.json")!
 
     enum State: Equatable {
         case idle
@@ -171,9 +176,6 @@ final class AppUpdater {
     }
 
     func startAutomaticChecks() {
-        // Fork build: an automatic update would replace it with the official release.
-        // `tailremote update` still installs the official build on request.
-        if Self.isForkBuild { return }
         guard periodicTask == nil else { return }
         periodicTask = Task { [weak self] in
             // Delay initial check so startup stays snappy.
@@ -185,10 +187,7 @@ final class AppUpdater {
         }
     }
 
-    static let isForkBuild = true
-
     func checkIfStale(minInterval: TimeInterval = 30 * 60) {
-        if Self.isForkBuild { return }
         guard Date().timeIntervalSince(lastCheckedAt) >= minInterval else { return }
         Task { [weak self] in
             await self?.checkForUpdates(manual: false)
