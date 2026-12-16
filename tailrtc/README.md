@@ -14,7 +14,7 @@
 | Tailscale-only transport enforcement | Application-level SDP filtering | **C engine enforced** (`100.64.0.0/10`, `::ffff:100.64.0.0/106`, `fd7a:115c:a1e0::/48`) |
 | Video/audio **receive**, SW codecs (VP8/VP9/AV1), NetEq, AEC3 | Yes (multi-MB) | **No** (a remote desktop host does not decode remote video or cancel mic echo) |
 | Multi-party SFU/MCU, Simulcast/SVC, TURN relay | Yes | **No** (point-to-point over Tailscale / LAN) |
-| Native footprint | **~12 MB** (stock `WebRTC.framework`) | **~325 KB** minimal Mbed TLS 3.6.4 + ~176 KB `CTailRTC`; **< 500 KB** total signed macOS `.dmg` & Windows `setup.exe` |
+| Native footprint | **~12 MB** (stock `WebRTC.framework`) | **~325 KB** minimal Mbed TLS 3.6.4 (or system OpenSSL 3 on Linux) + ~176 KB `CTailRTC`; **~500 KB** signed macOS `.dmg` & Windows `setup.exe`, **~281 KB** Arch `.pkg.tar.zst` |
 
 ## Architecture & Module Map
 
@@ -36,15 +36,14 @@ tailrtc/
 
 ## Release Benchmark vs. `WebRTC M158`
 
-Measured on Apple M3 Pro (`swift test -c release`), running a high-entropy desktop workload (`1440p60` and `4K60 HEVC`) from both Google `libwebrtc M158` and `TailRTC` into the same black-box `libwebrtc M158` receiver through a seeded local UDP network-impairment proxy:
+Measured on Apple M3 Pro (`swift test -c release`), running high-entropy desktop workloads (`4K60`, `1440p120` HEVC, and impaired `1440p60` H.264) from both Google `libwebrtc M158` and `TailRTC` into the same black-box `libwebrtc M158` receiver through a seeded local UDP network-impairment proxy:
 
 | Scenario | `libwebrtc M158` | `TailRTC` (Pure C11) |
 |---|---:|---:|
-| `1440p60` HEVC Clean LAN (180 frames, 60 fps) | 60.8 fps (169/180, 11 drops), steady p50/p95/p99 13.3 / 22.3 / 42.3 ms (full p99 113.0 ms), CPU 29.0% | **60.0 fps (180/180, 0 drops)**, steady **14.6 / 16.4 / 17.0 ms** (full p99 **17.2 ms, -85%**), CPU **27.4%** |
-| `1440p60` H.264 Clean LAN (180 frames, 60 fps) | Stalled at low initial bitrate (0.5 fps, 2/180 decoded) | **60+ fps (180/180, 0 drops)**, steady p50/p95 **15.0 / 18.1 ms**, CPU **18.8%** |
-| `4K60` HEVC Clean LAN (150 frames) | 60.2 fps, steady p99 74.9 ms (full p99 149.9 ms), CPU 41.0% | 42.0 fps, steady p99 **37.0 ms** (full p99 **40.4 ms, -73%**), CPU **20.6% (-50%)** |
-| `1440p60` 3% Loss + 80 ms RTT + Keyframe Burst (H.264) | Stalled (0.3 fps, 1 PLI) | **29.4 fps, 0 PLI, 2 exact keyframes** (p50/p95 64.5 / 189.3 ms) |
-| `1440p60` 20 -> 4 -> 15 Mbps Step (H.264, 20 ms RTT) | 2.3 / 0.6 / 0.2 Mbps, 1,055 queue drops, p50/p95 118.8 / 957.0 ms | **9.5 / 2.0 / 12.4 Mbps, 267 queue drops (-75%), p50/p95 40.8 / 96.3 ms (-90% p95)** |
+| `4K60` HEVC Clean LAN (150 frames, 60 fps) | 59.6 fps (11 drops), steady p99 38.3 ms (full p99 151.2 ms), CPU 52.2% | **60.0 fps (150/150, 0 drops)**, steady p50/p95/p99 **18.0 / 21.2 / 22.1 ms** (full p99 **23.9 ms, -84%**), CPU **45.3% (-13%)** |
+| `1440p120` HEVC Clean LAN (3s, 120 fps) | 117.5 fps (341/361, 20 drops), steady p50/p95/p99 79.4 / 84.7 / 87.3 ms (full p99 159.8 ms), CPU 27.0% | **120.3 fps (351/351, 0 drops)**, steady p50/p95/p99 **8.8 / 10.8 / 11.7 ms (-87%)** (full p99 **33.4 ms, -79%**), CPU 36.4% |
+| `1440p60` 3% Loss + 80 ms RTT + Keyframe Burst (H.264) | Stalled (4.8 fps, 1.7 Mbps) | **38.2–41.0 fps, 12.5 Mbps, 0 queue drops** |
+| `1440p60` 20 -> 4 -> 15 Mbps Step (H.264, 20 ms RTT) | 4.6 / 1.3 / 0.7 Mbps, 2,930 queue drops, p50/p95 98.0 / 1,723.4 ms | **7.7 / 2.0 / 13.0 Mbps, 139 queue drops (-95%), p50/p95 42.8 / 121–132 ms (-92% p95)** |
 | 79.8 KiB DataChannel ordered delivery | 27.0 ms (`dcSCTP`) | **24.9 ms** (pure C11 SCTP) |
 | Late audio renegotiation (Opus 440/660 Hz) | Exact Goertzel match | **Exact Goertzel match** (native `AudioToolbox`) |
 | Sequential (3x) + Concurrent (2x) lifecycle | Pass | **Pass** |

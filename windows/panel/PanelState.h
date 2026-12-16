@@ -114,6 +114,7 @@ void apply(Snapshot next);
 
 // PanelActions.cpp
 std::wstring currentDirectShareUrl();
+std::wstring currentDirectQrUrl();
 void copyTextToClipboard(const std::wstring &text, UINT timerId = 0, UINT durationMs = 1600);
 void copyAiPrompt(const std::wstring &context, const std::wstring &rawError, const std::wstring &status,
                   UINT timerId);
@@ -126,11 +127,19 @@ bool openUrl(const std::wstring &url, bool appMode = false);
 
 // PanelDraw.cpp
 void paint();
+std::wstring formatOfflineSubtitle(const Peer &peer);
+bool peerIsControlling(const Peer &peer);
+std::wstring peerActionLabel(const Peer &peer);
+float peerActionButtonWidth(int rowWidthPx);
 bool peerRelayInfo(const Peer &peer, std::string &regionOut);
 std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut);
 RECT peerRelayLinkRect(size_t index);
 RECT peerNameRect(size_t index);
 void openTroubleshootingDocs();
+
+// PanelMessages.cpp
+LRESULT handlePanelTimer(HWND w, UINT_PTR timer);
+LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b);
 
 // PanelUia.cpp
 LRESULT handlePanelGetObject(HWND w, WPARAM a, LPARAM b);

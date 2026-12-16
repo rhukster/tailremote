@@ -1,10 +1,10 @@
-// Standalone unit tests for windows/host/TailOpus.{h,c}.
+// Standalone unit tests for shared/TailOpus.{h,c}.
 // Build & run:
-//   clang -std=c11 -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -c windows/host/TailOpus.c -o /tmp/tailopus.o
+//   clang -std=c11 -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -c shared/TailOpus.c -o /tmp/tailopus.o
 //   clang++ -std=c++20 -O2 -fsanitize=address,undefined -Wall -Wextra -Werror windows/tests/test_tailopus.cpp /tmp/tailopus.o -o /tmp/test_tailopus -lm
 //   /tmp/test_tailopus
 
-#include "../host/TailOpus.h"
+#include "../../shared/TailOpus.h"
 
 #ifdef TAILOPUS_TEST_WITH_LIBOPUS
 #include <opus/opus.h>

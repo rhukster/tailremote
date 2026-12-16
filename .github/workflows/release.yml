@@ -17,6 +17,13 @@ on:
           - test-signing
           - release-signing
         default: test-signing
+      windows_signing:
+        description: 'Windows code signing mode (external hardware signing or SignPath.io)'
+        type: choice
+        options:
+          - external
+          - signpath
+        default: external
       publish_cloudflare:
         description: 'Upload fallback binaries to R2 and deploy latest.json to Cloudflare Pages'
         type: boolean
@@ -24,10 +31,13 @@ on:
       draft:
         description: 'Create GitHub Release as a draft (e.g. before swapping in signed Windows binaries)'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
+
+env:
+  ESBUILD_VERSION: '0.28.2'
 
 jobs:
   meta:
@@ -37,21 +47,54 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
       signing_policy: ${{ steps.v.outputs.signing_policy }}
+      windows_signing: ${{ steps.v.outputs.windows_signing }}
+      draft: ${{ steps.v.outputs.draft }}
+      publish_cloudflare: ${{ steps.v.outputs.publish_cloudflare }}
     steps:
       - id: v
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SIGNING_POLICY: ${{ inputs.signing_policy }}
+          INPUT_WINDOWS_SIGNING: ${{ inputs.windows_signing }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PUBLISH_CLOUDFLARE: ${{ inputs.publish_cloudflare }}
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            RAW="${{ inputs.version }}"
-            POLICY="${{ inputs.signing_policy }}"
+            RAW="$INPUT_VERSION"
+            POLICY="$INPUT_SIGNING_POLICY"
+            WIN_SIGNING="${INPUT_WINDOWS_SIGNING:-external}"
+            DRAFT="$INPUT_DRAFT"
+            PUBLISH_CF="$INPUT_PUBLISH_CLOUDFLARE"
           else
             RAW="${GITHUB_REF_NAME}"
             POLICY="release-signing"
+            WIN_SIGNING="external"
+            DRAFT="true"
+            PUBLISH_CF="false"
+          fi
+          if [[ "$WIN_SIGNING" != "external" && "$WIN_SIGNING" != "signpath" ]]; then
+            echo "::error::Invalid windows_signing mode: ${WIN_SIGNING}"
+            exit 1
+          fi
+          if [[ "$WIN_SIGNING" == "external" ]]; then
+            if [[ "$POLICY" == "release-signing" && "$DRAFT" != "true" ]]; then
+              echo "::error::Refusing non-draft release when windows_signing is 'external'. Keep draft=true until signed Windows binaries are uploaded."
+              exit 1
+            fi
+            DRAFT="true"
+            if [[ "$PUBLISH_CF" == "true" ]]; then
+              echo "::notice::Disabling Cloudflare publish while windows_signing is 'external'."
+              PUBLISH_CF="false"
+            fi
           fi
           VERSION="${RAW#v}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
           echo "signing_policy=${POLICY}" >> "$GITHUB_OUTPUT"
+          echo "windows_signing=${WIN_SIGNING}" >> "$GITHUB_OUTPUT"
+          echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
+          echo "publish_cloudflare=${PUBLISH_CF}" >> "$GITHUB_OUTPUT"
 
   build-macos:
     if: needs.meta.outputs.signing_policy == 'release-signing'
@@ -77,15 +120,15 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ needs.meta.outputs.version }}" macos/Packaging/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ needs.meta.outputs.version }}" macos/Packaging/Info.plist
 
-      - name: Import Apple Developer ID certificate (if configured)
+      - name: Import Apple Developer ID certificate
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD || 'tailremote-ci-temp' }}
         run: |
           if [[ -z "$MACOS_CERT_P12" || -z "$MACOS_CERT_PASSWORD" ]]; then
-            echo "Skipping certificate import (MACOS_CERT_P12 / MACOS_CERT_PASSWORD not set)."
-            exit 0
+            echo "::error::Missing required macOS signing secrets (MACOS_CERT_P12 / MACOS_CERT_PASSWORD)."
+            exit 1
           fi
           KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
           CERT_PATH="$RUNNER_TEMP/cert.p12"
@@ -99,15 +142,15 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
-      - name: Store Apple notarytool profile (if configured)
+      - name: Store Apple notarytool profile
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           if [[ -z "$APPLE_ID" || -z "$APPLE_TEAM_ID" || -z "$APPLE_APP_PASSWORD" ]]; then
-            echo "Skipping notarization setup (APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not set)."
-            exit 0
+            echo "::error::Missing required Apple notarization secrets (APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD)."
+            exit 1
           fi
           xcrun notarytool store-credentials tailremote-ci \
             --apple-id "$APPLE_ID" \
@@ -121,11 +164,22 @@ jobs:
           path: tailrtc/.deps/mbedtls-min
           key: mbedtls-macos-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}
 
-      - name: Install esbuild for AST web minification
+      - name: Install xz and pinned esbuild
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install esbuild
+        run: |
+          brew install xz
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/darwin-arm64/bin/esbuild"
+          if [[ ! -x "$ESBUILD_BIN" ]]; then
+            ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
+          fi
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
 
       - name: macOS Release GUI smoke & deterministic UI fuzzer
         run: |
@@ -134,6 +188,8 @@ jobs:
           python3 tests/macos/ui_smoke_fuzz.py --app macos/.build/TailRemote.app
 
       - name: Build and package macOS app
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: ./macos/release.sh
 
       - name: macOS Release smoke gate
@@ -184,8 +240,10 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-arm64
+          if-no-files-found: error
           path: |
             macos/dist/TailRemote-${{ needs.meta.outputs.version }}-arm64.zip
+            macos/dist/TailRemote-${{ needs.meta.outputs.version }}-arm64.tar.xz
             macos/dist/TailRemote-${{ needs.meta.outputs.version }}-arm64.dmg
 
   build-windows:
@@ -206,18 +264,22 @@ jobs:
       - name: Install esbuild for AST web minification
         shell: pwsh
         run: |
-          npm install -g esbuild
+          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION"
           $npmRoot = (npm root -g).Trim()
+          $resolved = $null
           foreach ($cand in @(
             (Join-Path $npmRoot 'esbuild\node_modules\@esbuild\win32-x64\esbuild.exe'),
             (Join-Path $npmRoot '@esbuild\win32-x64\esbuild.exe')
           )) {
             if (Test-Path -LiteralPath $cand) {
-              "ESBUILD_PATH=$cand" >> $env:GITHUB_ENV
+              $resolved = $cand
               break
             }
           }
-          esbuild --version
+          if (-not $resolved) { throw "Pinned esbuild binary not found under $npmRoot" }
+          $actual = (& $resolved --version).Trim()
+          if ($actual -ne $env:ESBUILD_VERSION) { throw "Expected esbuild $env:ESBUILD_VERSION, got $actual" }
+          "ESBUILD_PATH=$resolved" >> $env:GITHUB_ENV
 
       - name: Build and package Windows x64
         shell: pwsh
@@ -246,6 +308,7 @@ jobs:
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Check SignPath secrets
+        if: needs.meta.outputs.windows_signing == 'signpath'
         shell: pwsh
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -255,8 +318,8 @@ jobs:
             throw 'SIGNPATH_API_TOKEN and SIGNPATH_ORGANIZATION_ID are required.'
           }
 
-      - name: Upload unsigned Windows artifacts for SignPath
-        id: signpath_artifact
+      - name: Upload unsigned Windows artifacts
+        id: unsigned_windows_artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-x64-unsigned
@@ -266,6 +329,7 @@ jobs:
           if-no-files-found: error
 
       - name: Submit Windows artifacts to SignPath.io
+        if: needs.meta.outputs.windows_signing == 'signpath'
         uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -273,18 +337,21 @@ jobs:
           project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG || 'tailremote' }}
           signing-policy-slug: ${{ needs.meta.outputs.signing_policy }}
           artifact-configuration-slug: windows-zip
-          github-artifact-id: ${{ steps.signpath_artifact.outputs.artifact-id }}
+          github-artifact-id: ${{ steps.unsigned_windows_artifact.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: dist-signed
 
       - name: Signed Windows installer size ledger
+        if: needs.meta.outputs.windows_signing == 'signpath'
         shell: pwsh
         run: |
           $setup = 'dist-signed/TailRemote-${{ needs.meta.outputs.version }}-windows-x64-setup.exe'
           $setupBytes = (Get-Item -LiteralPath $setup).Length
           "Signed Windows setup.exe: $setupBytes bytes." >> $env:GITHUB_STEP_SUMMARY
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Upload signed Windows artifacts
+        if: needs.meta.outputs.windows_signing == 'signpath'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-x64
           path: |
@@ -304,16 +371,14 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             cmake ninja pkgconf wayland wayland-protocols libpipewire wl-clipboard \
-            curl bzip2 tar zstd python esbuild nodejs
-
-      - name: Cache Mbed TLS (Linux x86_64)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: tailrtc/.deps/mbedtls-min
-          key: mbedtls-linux-${{ runner.arch }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h') }}
-
-      - name: Build minimal Mbed TLS
-        run: ./tailrtc/scripts/build_mbedtls_min.sh
+            curl openssl bzip2 tar zstd python nodejs npm
+          npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          ESBUILD_BIN="/opt/tailremote-esbuild/node_modules/@esbuild/linux-x64/bin/esbuild"
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found at $ESBUILD_BIN"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          chmod -R a+rX /opt/tailremote-esbuild
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
 
       - name: Build Arch package
         env:
@@ -328,7 +393,7 @@ jobs:
           chown -R builder:builder "$WORK_DIR"
           chmod -R a+rX "$PWD"
           echo 'COMPRESSZST=(zstd -c -T0 -19 -)' >> /etc/makepkg.conf
-          su - builder -c "cd '$WORK_DIR' && TAILREMOTE_SRC_DIR='$PWD' makepkg -f --noconfirm"
+          su - builder -c "cd '$WORK_DIR' && TAILREMOTE_SRC_DIR='$PWD' ESBUILD_PATH='$ESBUILD_PATH' ESBUILD_VERSION='$ESBUILD_VERSION' makepkg -f --noconfirm"
           cp "$WORK_DIR"/tailremote-*.pkg.tar.zst dist/
           ls -lh dist/
 
@@ -356,6 +421,7 @@ jobs:
           path: release-artifacts
 
       - name: Download final Windows artifacts
+        if: needs.meta.outputs.windows_signing == 'signpath'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: windows-x64
@@ -368,6 +434,7 @@ jobs:
           path: release-artifacts
 
       - name: Generate latest.json
+        if: needs.meta.outputs.windows_signing == 'signpath'
         env:
           RELEASE_NOTES: ${{ inputs.notes }}
         run: |
@@ -388,6 +455,7 @@ jobs:
           V="${{ needs.meta.outputs.version }}"
           [[ -f "release-artifacts/TailRemote-${V}-arm64.dmg" ]] && cp "release-artifacts/TailRemote-${V}-arm64.dmg" "latest-aliases/TailRemote-arm64.dmg"
           [[ -f "release-artifacts/TailRemote-${V}-arm64.zip" ]] && cp "release-artifacts/TailRemote-${V}-arm64.zip" "latest-aliases/TailRemote-arm64.zip"
+          [[ -f "release-artifacts/TailRemote-${V}-arm64.tar.xz" ]] && cp "release-artifacts/TailRemote-${V}-arm64.tar.xz" "latest-aliases/TailRemote-arm64.tar.xz"
           [[ -f "release-artifacts/TailRemote-${V}-windows-x64-setup.exe" ]] && cp "release-artifacts/TailRemote-${V}-windows-x64-setup.exe" "latest-aliases/TailRemote-windows-x64-setup.exe"
           [[ -f "release-artifacts/TailRemote-${V}-windows-x64.zip" ]] && cp "release-artifacts/TailRemote-${V}-windows-x64.zip" "latest-aliases/TailRemote-windows-x64.zip"
           shopt -s nullglob
@@ -405,21 +473,39 @@ jobs:
           RELEASE_NOTES: ${{ inputs.notes || format('TailRemote {0}', needs.meta.outputs.tag) }}
         run: |
           printf '%s' "$RELEASE_NOTES" > release-notes.txt
-          if gh release view "${{ needs.meta.outputs.tag }}" >/dev/null 2>&1; then
-            git fetch origin "refs/tags/${{ needs.meta.outputs.tag }}:refs/tags/${{ needs.meta.outputs.tag }}"
-            TAG_SHA=$(git rev-parse "${{ needs.meta.outputs.tag }}^{commit}")
-            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
-              echo "::error::Release tag ${{ needs.meta.outputs.tag }} points to $TAG_SHA; expected $GITHUB_SHA."
+          V="${{ needs.meta.outputs.version }}"
+          TAG="${{ needs.meta.outputs.tag }}"
+          WIN_SIGNING="${{ needs.meta.outputs.windows_signing }}"
+          DRAFT="${{ needs.meta.outputs.draft }}"
+          if [[ "$WIN_SIGNING" != "signpath" ]]; then
+            DRAFT="true"
+          fi
+          if [[ "$DRAFT" != "true" ]]; then
+            if [[ ! -f "release-artifacts/TailRemote-${V}-windows-x64.zip" || ! -f "release-artifacts/TailRemote-${V}-windows-x64-setup.exe" ]]; then
+              echo "::error::Refusing to publish non-draft release without signed Windows artifacts."
               exit 1
             fi
-            gh release upload "${{ needs.meta.outputs.tag }}" release-artifacts/* latest-aliases/* --clobber
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+            if [[ "$IS_DRAFT" != "true" ]]; then
+              echo "::error::Refusing to overwrite assets on published release $TAG"
+              exit 1
+            fi
+            git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            TAG_SHA=$(git rev-parse "${TAG}^{commit}")
+            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release tag ${TAG} points to $TAG_SHA; expected $GITHUB_SHA."
+              exit 1
+            fi
+            gh release upload "$TAG" release-artifacts/* latest-aliases/* --clobber
           else
             EXTRA_FLAG="--latest"
-            if [[ "${{ inputs.draft }}" == "true" ]]; then
+            if [[ "$DRAFT" == "true" ]]; then
               EXTRA_FLAG="--draft"
             fi
-            gh release create "${{ needs.meta.outputs.tag }}" release-artifacts/* latest-aliases/* \
-            --title "TailRemote ${{ needs.meta.outputs.tag }}" \
+            gh release create "$TAG" release-artifacts/* latest-aliases/* \
+            --title "TailRemote ${TAG}" \
             --target "$GITHUB_SHA" \
             --notes-file release-notes.txt \
             "$EXTRA_FLAG"
@@ -434,7 +520,7 @@ jobs:
             release-artifacts/SHA256SUMS.txt
 
       - name: Upload fallback binaries to Cloudflare R2 (if configured)
-        if: ${{ inputs.publish_cloudflare }}
+        if: needs.meta.outputs.publish_cloudflare == 'true' && needs.meta.outputs.windows_signing == 'signpath'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -455,7 +541,7 @@ jobs:
 
       - name: Check Cloudflare Pages secrets
         id: cf_cfg
-        if: ${{ inputs.publish_cloudflare }}
+        if: needs.meta.outputs.publish_cloudflare == 'true' && needs.meta.outputs.windows_signing == 'signpath'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -467,7 +553,7 @@ jobs:
           fi
 
       - name: Deploy latest.json to Cloudflare Pages (if configured)
-        if: steps.cf_cfg.outputs.enabled == 'true'
+        if: steps.cf_cfg.outputs.enabled == 'true' && needs.meta.outputs.windows_signing == 'signpath'
         uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}

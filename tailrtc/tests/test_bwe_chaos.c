@@ -354,6 +354,9 @@ static void sim_step_frame(sim_t *s, const sim_net_t *net, sim_sample_t *out)
         s->last_fb_us = s->now_us;
     }
 
+    if (!net->blackout) {
+        tailrtc_bwe_on_rtt(&s->bwe, 2.0 * net->prop_one_way_ms + s->cur_queue_ms, s->now_us);
+    }
     out->target_bps = s->bwe.target_bps;
     out->sent_bps = s->bwe.sent_bps;
     out->queue_ms = s->cur_queue_ms;

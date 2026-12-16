@@ -230,3 +230,56 @@ export async function setViewerOffer(pc, display, fps, codec) {
   }
   return { hevcLevel: verifiedHEVCLevel };
 }
+
+export function createJitterBufferController(pc, isActive) {
+  let videoReceiver = null;
+  let targetMs = null;
+  let timer = null;
+  const apply = (ms) => {
+    if (!videoReceiver || targetMs === ms) return;
+    targetMs = ms;
+    if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = ms === null ? null : ms / 1000;
+    if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = ms;
+  };
+  const stop = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const probe = async () => {
+    if (!isActive() || !videoReceiver || pc.connectionState !== 'connected') return;
+    try {
+      const report = await pc.getStats();
+      if (!isActive()) return;
+      let pair = null;
+      for (const r of report.values()) {
+        if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) {
+          pair = r;
+          break;
+        }
+      }
+      const rttMs = Number.isFinite(pair?.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null;
+      if (rttMs !== null) {
+        if (rttMs >= 80) apply(50);
+        else if (rttMs >= 20) apply(30);
+        else if (rttMs < 3) apply(0);
+        else if (rttMs < 15) apply(null);
+      }
+    } catch {}
+  };
+  const schedule = (delayMs, step = 0) => {
+    stop();
+    if (!isActive() || pc.connectionState !== 'connected') return;
+    timer = setTimeout(async () => {
+      timer = null;
+      await probe();
+      schedule(step === 0 ? 400 : (step === 1 ? 900 : 5000), step + 1);
+    }, delayMs);
+  };
+  return {
+    setReceiver(receiver) { videoReceiver = receiver || null; },
+    start() { schedule(200, 0); },
+    stop,
+  };
+}

@@ -1,8 +1,5 @@
 #include "sctp_internal.h"
 
-#include <mbedtls/md.h>
-#include <mbedtls/platform_util.h>
-
 #include <stdlib.h>
 #include <string.h>
 
@@ -53,13 +50,7 @@ static uint32_t sctp_packet_crc32c(const uint8_t *pkt, size_t len)
 
 static int sctp_random_bytes(uint8_t *out, size_t len)
 {
-#if defined(_WIN32)
-    return tailrtc_cng_random(NULL, out, len) == 0 ? 0 : -1;
-#elif defined(__APPLE__)
-    return tailrtc_apple_random(NULL, out, len) == 0 ? 0 : -1;
-#else
-    return tailrtc_linux_random(NULL, out, len) == 0 ? 0 : -1;
-#endif
+    return tailrtc_random_bytes(out, len);
 }
 
 static bool sctp_compute_cookie_mac(const uint8_t secret[32],
@@ -67,13 +58,12 @@ static bool sctp_compute_cookie_mac(const uint8_t secret[32],
                                     uint8_t out_mac[16])
 {
     uint8_t digest[32];
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!md || mbedtls_md_hmac(md, secret, 32u, body, 32u, digest) != 0) {
-        mbedtls_platform_zeroize(digest, sizeof(digest));
+    if (tailrtc_hmac_sha256(secret, 32u, body, 32u, digest) != 0) {
+        tailrtc_zeroize(digest, sizeof(digest));
         return false;
     }
     memcpy(out_mac, digest, 16u);
-    mbedtls_platform_zeroize(digest, sizeof(digest));
+    tailrtc_zeroize(digest, sizeof(digest));
     return true;
 }
 
@@ -224,7 +214,7 @@ void tailrtc_sctp_destroy(tailrtc_sctp_t *sctp)
     if (!sctp) {
         return;
     }
-    mbedtls_platform_zeroize(sctp->cookie_secret, sizeof(sctp->cookie_secret));
+    tailrtc_zeroize(sctp->cookie_secret, sizeof(sctp->cookie_secret));
     tailrtc_mutex_destroy(&sctp->tx_msg_lock);
     free(sctp);
 }

@@ -1,4 +1,4 @@
-#include "../host/Input.h"
+#include "../host/rtc/Input.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -117,7 +117,10 @@ void testScanCodeMapping() {
     assertScanKey(input, sink, "Period", 0x34, false);
     assertScanKey(input, sink, "Slash", 0x35, false);
     assertScanKey(input, sink, "IntlBackslash", 0x56, false);
+    assertScanKey(input, sink, "KanaMode", 0x70, false);
     assertScanKey(input, sink, "IntlRo", 0x73, false);
+    assertScanKey(input, sink, "Convert", 0x79, false);
+    assertScanKey(input, sink, "NonConvert", 0x7B, false);
     assertScanKey(input, sink, "IntlYen", 0x7D, false);
     assertScanKey(input, sink, "NumpadEqual", 0x59, false);
     assertScanKey(input, sink, "NumpadComma", 0x7E, false);
@@ -149,6 +152,13 @@ void testScanCodeMapping() {
     assertScanKey(input, sink, "MetaLeft", 0x5B, true);
     assertScanKey(input, sink, "MetaRight", 0x5C, true);
     assertScanKey(input, sink, "ContextMenu", 0x5D, true);
+    assertScanKey(input, sink, "AudioVolumeMute", 0x20, true);
+    assertScanKey(input, sink, "AudioVolumeDown", 0x2E, true);
+    assertScanKey(input, sink, "AudioVolumeUp", 0x30, true);
+    assertScanKey(input, sink, "MediaTrackPrevious", 0x10, true);
+    assertScanKey(input, sink, "MediaTrackNext", 0x19, true);
+    assertScanKey(input, sink, "MediaPlayPause", 0x22, true);
+    assertScanKey(input, sink, "MediaStop", 0x24, true);
 
     // Pause uses VK_PAUSE without KEYEVENTF_SCANCODE
     sink.clear();
@@ -157,6 +167,26 @@ void testScanCodeMapping() {
     CHECK(sink.events.size() == 2);
     CHECK(sink.events[0].ki.wVk == VK_PAUSE && sink.events[0].ki.wScan == 0 && sink.events[0].ki.dwFlags == 0);
     CHECK(sink.events[1].ki.wVk == VK_PAUSE && sink.events[1].ki.wScan == 0 && sink.events[1].ki.dwFlags == KEYEVENTF_KEYUP);
+
+    // Lang1 (VK_HANGUL) and Lang2 (VK_HANJA) dispatch by VK without KEYEVENTF_SCANCODE on both binary and JSON paths
+    struct VkCase { std::string_view code; WORD vk; };
+    for (const VkCase c : {VkCase{"Lang1", VK_HANGUL}, VkCase{"Lang2", VK_HANJA}}) {
+        sink.clear();
+        auto langDown = makeBinaryKey(true, c.code);
+        auto langUp = makeBinaryKey(false, c.code);
+        input.receiveBinary(langDown.data(), langDown.size());
+        input.receiveBinary(langUp.data(), langUp.size());
+        CHECK(sink.events.size() == 2);
+        CHECK(sink.events[0].type == INPUT_KEYBOARD && sink.events[0].ki.wVk == c.vk && sink.events[0].ki.wScan == 0 && sink.events[0].ki.dwFlags == 0);
+        CHECK(sink.events[1].type == INPUT_KEYBOARD && sink.events[1].ki.wVk == c.vk && sink.events[1].ki.wScan == 0 && sink.events[1].ki.dwFlags == KEYEVENTF_KEYUP);
+
+        sink.clear();
+        input.receive(makeJsonKey(true, c.code));
+        input.receive(makeJsonKey(false, c.code));
+        CHECK(sink.events.size() == 2);
+        CHECK(sink.events[0].type == INPUT_KEYBOARD && sink.events[0].ki.wVk == c.vk && sink.events[0].ki.wScan == 0 && sink.events[0].ki.dwFlags == 0);
+        CHECK(sink.events[1].type == INPUT_KEYBOARD && sink.events[1].ki.wVk == c.vk && sink.events[1].ki.wScan == 0 && sink.events[1].ki.dwFlags == KEYEVENTF_KEYUP);
+    }
 }
 
 void testHeldKeysRepeatReleaseAndMalformed() {
@@ -189,26 +219,36 @@ void testHeldKeysRepeatReleaseAndMalformed() {
     input.receive(makeJsonKey(false, "Enter")); // duplicate up -> suppressed
     CHECK(sink.events.size() == 4);
 
-    // Hold AltRight (extended), IntlBackslash (non-extended), Pause (VK_PAUSE) and call release()
+    // Hold AltRight (extended), IntlBackslash (non-extended), Pause (VK_PAUSE), Lang1 (VK_HANGUL), Lang2 (VK_HANJA) and call release()
     sink.clear();
     auto altDown = makeBinaryKey(true, "AltRight");
     auto isoDown = makeBinaryKey(true, "IntlBackslash");
+    auto langDown = makeBinaryKey(true, "Lang1");
+    auto hanjaDown = makeBinaryKey(true, "Lang2");
     input.receiveBinary(altDown.data(), altDown.size());
     input.receiveBinary(isoDown.data(), isoDown.size());
+    input.receiveBinary(langDown.data(), langDown.size());
+    input.receiveBinary(hanjaDown.data(), hanjaDown.size());
     input.receive(makeJsonKey(true, "Pause"));
-    CHECK(sink.events.size() == 3);
+    CHECK(sink.events.size() == 5);
 
     sink.clear();
     input.release();
-    // Should release NumpadEnter (0x9C), AltRight (0xB8), IntlBackslash (0x56), Pause (0x45)
-    CHECK(sink.events.size() == 4);
-    bool sawNumpadEnter = false, sawAltRight = false, sawIso = false, sawPause = false;
+    // Should release NumpadEnter (0x9C), AltRight (0xB8), IntlBackslash (0x56), Pause (0x45), Lang1 (0x7F), Lang2 (0xFF)
+    CHECK(sink.events.size() == 6);
+    bool sawNumpadEnter = false, sawAltRight = false, sawIso = false, sawPause = false, sawHangul = false, sawHanja = false;
     for (const auto& ev : sink.events) {
         CHECK(ev.type == INPUT_KEYBOARD);
         CHECK((ev.ki.dwFlags & KEYEVENTF_KEYUP) != 0);
         if (ev.ki.wVk == VK_PAUSE) {
             CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
             sawPause = true;
+        } else if (ev.ki.wVk == VK_HANGUL) {
+            CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
+            sawHangul = true;
+        } else if (ev.ki.wVk == VK_HANJA) {
+            CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
+            sawHanja = true;
         } else if (ev.ki.wScan == 0x1C && (ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) {
             sawNumpadEnter = true;
         } else if (ev.ki.wScan == 0x38 && (ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) {
@@ -217,12 +257,105 @@ void testHeldKeysRepeatReleaseAndMalformed() {
             sawIso = true;
         }
     }
-    CHECK(sawNumpadEnter && sawAltRight && sawIso && sawPause);
+    CHECK(sawNumpadEnter && sawAltRight && sawIso && sawPause && sawHangul && sawHanja);
 
     // Second release is a no-op
     sink.clear();
     input.release();
     CHECK(sink.events.empty());
+}
+
+std::vector<uint8_t> makeBinaryMouseButton(bool down, uint8_t button, uint16_t x = 0x8000, uint16_t y = 0x8000, uint32_t seq = 0) {
+    return {
+        static_cast<uint8_t>(down ? 0x02u : 0x03u),
+        0u,
+        button,
+        static_cast<uint8_t>(x & 0xFFu),
+        static_cast<uint8_t>((x >> 8) & 0xFFu),
+        static_cast<uint8_t>(y & 0xFFu),
+        static_cast<uint8_t>((y >> 8) & 0xFFu),
+        static_cast<uint8_t>(seq & 0xFFu),
+        static_cast<uint8_t>((seq >> 8) & 0xFFu),
+        static_cast<uint8_t>((seq >> 16) & 0xFFu),
+        static_cast<uint8_t>((seq >> 24) & 0xFFu),
+    };
+}
+
+std::string makeJsonMouseButton(bool down, int button) {
+    return std::string(R"({"type":"pointer","action":")") + (down ? "down" : "up") +
+           R"(","x":0.5,"y":0.5,"button":)" + std::to_string(button) + "}";
+}
+
+void testMouseButtonsAndXButtons() {
+    RecordedSink sink;
+    Input input(RECT{0, 0, 1920, 1080}, &RecordedSink::callback, &sink);
+
+    struct ExpectedButton {
+        int button;
+        DWORD downFlag;
+        DWORD upFlag;
+        DWORD data;
+    };
+    const ExpectedButton cases[] = {
+        {0, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0},
+        {1, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0},
+        {2, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0},
+        {3, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1},
+        {4, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2},
+    };
+
+    for (const auto& c : cases) {
+        // Binary down/up + duplicate down/orphan up suppression
+        sink.clear();
+        auto bDown = makeBinaryMouseButton(true, static_cast<uint8_t>(c.button));
+        auto bUp = makeBinaryMouseButton(false, static_cast<uint8_t>(c.button));
+        input.receiveBinary(bDown.data(), bDown.size());
+        input.receiveBinary(bDown.data(), bDown.size()); // duplicate down suppressed (move still emitted)
+        input.receiveBinary(bUp.data(), bUp.size());
+        input.receiveBinary(bUp.data(), bUp.size()); // orphan up suppressed (move still emitted)
+        CHECK(sink.events.size() == 6);
+        CHECK(sink.events[1].type == INPUT_MOUSE);
+        CHECK(sink.events[1].mi.dwFlags == c.downFlag);
+        CHECK(sink.events[1].mi.mouseData == c.data);
+        CHECK(sink.events[4].type == INPUT_MOUSE);
+        CHECK(sink.events[4].mi.dwFlags == c.upFlag);
+        CHECK(sink.events[4].mi.mouseData == c.data);
+
+        // JSON down/up
+        sink.clear();
+        input.receive(makeJsonMouseButton(true, c.button));
+        input.receive(makeJsonMouseButton(false, c.button));
+        CHECK(sink.events.size() == 4);
+        CHECK(sink.events[1].mi.dwFlags == c.downFlag);
+        CHECK(sink.events[1].mi.mouseData == c.data);
+        CHECK(sink.events[3].mi.dwFlags == c.upFlag);
+        CHECK(sink.events[3].mi.mouseData == c.data);
+    }
+
+    // Out-of-range buttons rejected
+    sink.clear();
+    for (uint8_t bad : {uint8_t(5), uint8_t(255)}) {
+        auto frame = makeBinaryMouseButton(true, bad);
+        input.receiveBinary(frame.data(), frame.size());
+    }
+    CHECK(sink.events.empty());
+
+    sink.clear();
+    input.receive(makeJsonMouseButton(true, -1));
+    input.receive(makeJsonMouseButton(true, 5));
+    CHECK(sink.events.empty());
+
+    // release() emits MOUSEEVENTF_XUP with XBUTTON1 and XBUTTON2
+    sink.clear();
+    auto x1Down = makeBinaryMouseButton(true, 3);
+    auto x2Down = makeBinaryMouseButton(true, 4);
+    input.receiveBinary(x1Down.data(), x1Down.size());
+    input.receiveBinary(x2Down.data(), x2Down.size());
+    sink.clear();
+    input.release();
+    CHECK(sink.events.size() == 2);
+    CHECK(sink.events[0].mi.dwFlags == MOUSEEVENTF_XUP && sink.events[0].mi.mouseData == XBUTTON1);
+    CHECK(sink.events[1].mi.dwFlags == MOUSEEVENTF_XUP && sink.events[1].mi.mouseData == XBUTTON2);
 }
 
 struct ScopedKeyboardLayout {
@@ -454,7 +587,7 @@ void testLiveSendInput() {
 
         CHECK(cap.chars == L"\u00F1\u00D1<>-\u00E1\u00E0");
 
-        // Empirical check: standalone AltRight (E0 38) + Digit2 -> @, AltRight + KeyE -> €
+        // Standalone AltRight (E0 38) + Digit2 -> @, AltRight + KeyE -> €
         cap.chars.clear();
         auto altDown = makeBinaryKey(true, "AltRight");
         auto altUp = makeBinaryKey(false, "AltRight");
@@ -509,6 +642,7 @@ void testLiveSendInput() {
 int main(int argc, char** argv) {
     testScanCodeMapping();
     testHeldKeysRepeatReleaseAndMalformed();
+    testMouseButtonsAndXButtons();
     testLayoutTranslationMatrix();
     if (argc > 1 && std::strcmp(argv[1], "--live") == 0) {
         testLiveSendInput();

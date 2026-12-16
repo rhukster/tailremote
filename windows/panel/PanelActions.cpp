@@ -1,3 +1,4 @@
+#include "BrowserSelect.h"
 #include "PanelState.h"
 #include "WinFs.h"
 
@@ -51,35 +52,101 @@ bool focusExistingPeerWindow(const std::wstring &peerName) {
     SetForegroundWindow(ctx.found);
     return true;
 }
-std::wstring findInstalledChrome() {
-    static constexpr wchar_t kAppPaths[] =
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe";
+std::wstring findAppPathExe(const wchar_t *exeName) {
+    std::wstring subkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\";
+    subkey += exeName;
     const HKEY kRoots[] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     for (HKEY root : kRoots) {
         wchar_t buf[MAX_PATH]{};
         DWORD sz = sizeof(buf);
-        if (RegGetValueW(root, kAppPaths, nullptr, RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS &&
+        if (RegGetValueW(root, subkey.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS &&
             buf[0] != L'\0') {
-            std::wstring path(buf);
-            if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"')
-                path = path.substr(1, path.size() - 2);
-            if (tv::fs::exists(path))
+            std::wstring path = normalizeExePath(buf);
+            if (!path.empty() && tv::fs::exists(path))
                 return path;
         }
     }
-    const KNOWNFOLDERID kFolders[] = {
-        FOLDERID_ProgramFiles,
-        FOLDERID_ProgramFilesX86,
-        FOLDERID_LocalAppData,
-    };
-    for (const auto &folderId : kFolders) {
-        PWSTR folder = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(folderId, 0, nullptr, &folder)) && folder) {
-            auto candidate = tv::fs::join(folder, L"Google\\Chrome\\Application\\chrome.exe");
-            CoTaskMemFree(folder);
-            if (tv::fs::exists(candidate))
-                return candidate;
+    return {};
+}
+
+std::wstring findInKnownFolders(std::initializer_list<KNOWNFOLDERID> folders,
+                                std::initializer_list<const wchar_t *> relPaths) {
+    for (const wchar_t *rel : relPaths) {
+        for (const auto &folderId : folders) {
+            PWSTR folder = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(folderId, 0, nullptr, &folder)) && folder) {
+                auto candidate = tv::fs::join(folder, rel);
+                CoTaskMemFree(folder);
+                if (tv::fs::exists(candidate))
+                    return candidate;
+            }
         }
+    }
+    return {};
+}
+
+std::wstring findInstalledBrowser(BrowserFamily family) {
+    switch (family) {
+    case BrowserFamily::Chrome:
+        if (auto p = findAppPathExe(L"chrome.exe"); !p.empty() && isRecognizedChromiumAppModeExe(p))
+            return p;
+        return findInKnownFolders(
+            {FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_LocalAppData},
+            {L"Google\\Chrome\\Application\\chrome.exe",
+             L"Google\\Chrome Beta\\Application\\chrome.exe",
+             L"Google\\Chrome Dev\\Application\\chrome.exe",
+             L"Google\\Chrome SxS\\Application\\chrome.exe"});
+    case BrowserFamily::Edge:
+        if (auto p = findAppPathExe(L"msedge.exe"); !p.empty())
+            return p;
+        return findInKnownFolders(
+            {FOLDERID_ProgramFilesX86, FOLDERID_ProgramFiles, FOLDERID_LocalAppData},
+            {L"Microsoft\\Edge\\Application\\msedge.exe",
+             L"Microsoft\\Edge Beta\\Application\\msedge.exe",
+             L"Microsoft\\Edge Dev\\Application\\msedge.exe",
+             L"Microsoft\\Edge SxS\\Application\\msedge.exe"});
+    case BrowserFamily::Brave:
+        if (auto p = findAppPathExe(L"brave.exe"); !p.empty())
+            return p;
+        return findInKnownFolders(
+            {FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_LocalAppData},
+            {L"BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+             L"BraveSoftware\\Brave-Browser-Beta\\Application\\brave.exe",
+             L"BraveSoftware\\Brave-Browser-Nightly\\Application\\brave.exe"});
+    case BrowserFamily::Chromium:
+        if (auto p = findAppPathExe(L"chromium.exe"); !p.empty())
+            return p;
+        return findInKnownFolders(
+            {FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86},
+            {L"Chromium\\Application\\chrome.exe",
+             L"Chromium\\Application\\chromium.exe"});
+    case BrowserFamily::Helium:
+        if (auto p = findAppPathExe(L"helium.exe"); !p.empty())
+            return p;
+        return findInKnownFolders(
+            {FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86},
+            {L"imput\\Helium\\Application\\helium.exe",
+             L"imput\\Helium\\Application\\chrome.exe",
+             L"Helium\\Application\\helium.exe",
+             L"Helium\\Application\\chrome.exe"});
+    case BrowserFamily::Vivaldi:
+        if (auto p = findAppPathExe(L"vivaldi.exe"); !p.empty())
+            return p;
+        return findInKnownFolders(
+            {FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86},
+            {L"Vivaldi\\Application\\vivaldi.exe"});
+    }
+    return {};
+}
+
+std::wstring queryDefaultHttpsExe() {
+    wchar_t browser[MAX_PATH]{};
+    DWORD len = ARRAYSIZE(browser);
+    if (SUCCEEDED(AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, L"https", nullptr, browser, &len)) &&
+        len > 0) {
+        std::wstring clean = normalizeExePath(browser);
+        if (!clean.empty() && tv::fs::exists(clean))
+            return clean;
     }
     return {};
 }
@@ -126,6 +193,16 @@ std::wstring currentDirectShareUrl() {
         return {};
     int idx = std::clamp(directAddrIndex, 0, int(model.directAddresses.size()) - 1);
     const auto &a = model.directAddresses[idx];
+    return a.shareUrl.empty() ? a.url : a.shareUrl;
+}
+
+std::wstring currentDirectQrUrl() {
+    if (model.directAddresses.empty())
+        return {};
+    int idx = std::clamp(directAddrIndex, 0, int(model.directAddresses.size()) - 1);
+    const auto &a = model.directAddresses[idx];
+    if (!a.qrUrl.empty())
+        return a.qrUrl;
     return a.shareUrl.empty() ? a.url : a.shareUrl;
 }
 
@@ -324,27 +401,18 @@ void showPeers(std::optional<std::vector<Peer>> &result, bool complete) {
 }
 
 bool openUrl(const std::wstring &url, bool appMode) {
+    const std::wstring defaultExe = queryDefaultHttpsExe();
     if (appMode) {
-        if (auto chrome = findInstalledChrome(); !chrome.empty()) {
+        if (auto browser = resolveAppModeBrowser(defaultExe, findInstalledBrowser); !browser.empty()) {
             const std::wstring arg = L"--app=" + url;
-            if ((INT_PTR)ShellExecuteW(window, L"open", chrome.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
+            if ((INT_PTR)ShellExecuteW(window, L"open", browser.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
                 return true;
         }
     }
-    wchar_t browser[MAX_PATH]{};
-    DWORD len = ARRAYSIZE(browser);
-    if (SUCCEEDED(AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, L"https", nullptr, browser, &len)) &&
-        len > 0 && tv::fs::exists(browser)) {
-        auto fname = tv::fs::filename(browser);
-        for (auto &ch : fname)
-            ch = towlower(ch);
-        if (fname.size() > 4 && fname.compare(fname.size() - 4, 4, L".exe") == 0 &&
-            fname != L"openwith.exe" && fname != L"launchwinapp.exe" && fname != L"rundll32.exe") {
-            const bool isChromium = (fname == L"msedge.exe" || fname == L"chrome.exe" || fname == L"brave.exe");
-            const std::wstring arg = (appMode && isChromium) ? (L"--app=" + url) : (L"\"" + url + L"\"");
-            if ((INT_PTR)ShellExecuteW(window, L"open", browser, arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
-                return true;
-        }
+    if (!defaultExe.empty() && !isSystemUrlWrapperExe(defaultExe)) {
+        const std::wstring arg = L"\"" + url + L"\"";
+        if ((INT_PTR)ShellExecuteW(window, L"open", defaultExe.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
+            return true;
     }
     return (INT_PTR)ShellExecuteW(window, nullptr, url.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
 }

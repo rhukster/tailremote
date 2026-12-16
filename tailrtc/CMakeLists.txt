@@ -4,55 +4,62 @@ project(tailrtc C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-set(MBEDTLS_HINTS "")
-if(DEFINED ENV{TAILRTC_MBEDTLS_PREFIX} AND NOT "$ENV{TAILRTC_MBEDTLS_PREFIX}" STREQUAL "")
-    list(APPEND MBEDTLS_HINTS "$ENV{TAILRTC_MBEDTLS_PREFIX}")
-endif()
-list(APPEND MBEDTLS_HINTS
-    "${CMAKE_CURRENT_SOURCE_DIR}/.deps/mbedtls-min"
-    /opt/homebrew/opt/mbedtls@3
-    /usr/local/opt/mbedtls@3
-    /opt/homebrew/opt/mbedtls
-    /usr/local/opt/mbedtls
-)
-set(MBEDTLS_PREFIX "")
-foreach(_prefix IN LISTS MBEDTLS_HINTS)
-    if(EXISTS "${_prefix}/include/mbedtls/build_info.h")
-        file(STRINGS "${_prefix}/include/mbedtls/build_info.h" _mbed_ver REGEX "^#define[ \t]+MBEDTLS_VERSION_MAJOR[ \t]+3([^0-9]|$)")
-        if(_mbed_ver)
-            set(MBEDTLS_PREFIX "${_prefix}")
-            break()
-        endif()
-    endif()
-endforeach()
-
+set(TAILRTC_CRYPTO_BACKEND "mbedtls" CACHE STRING "Crypto/DTLS backend: mbedtls or openssl")
 option(TAILRTC_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(TAILRTC_BUILD_TESTS "Build TailRTC C unit tests" ON)
 option(TAILRTC_DTLS_SERVER_ONLY "Build TailRTC with DTLS server role only (size optimization)" OFF)
 
-if(MBEDTLS_PREFIX)
-    find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h PATHS "${MBEDTLS_PREFIX}/include" NO_DEFAULT_PATH)
-    if(TAILRTC_DTLS_SERVER_ONLY)
-        find_library(MBEDTLS_SRV_LIB mbedtls_srv PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
-        if(MBEDTLS_SRV_LIB)
-            set(MBEDTLS_SSL_LIB "${MBEDTLS_SRV_LIB}")
+if(TAILRTC_CRYPTO_BACKEND STREQUAL "openssl")
+    find_package(OpenSSL 3.0 REQUIRED)
+elseif(TAILRTC_CRYPTO_BACKEND STREQUAL "mbedtls")
+    set(MBEDTLS_HINTS "")
+    if(DEFINED ENV{TAILRTC_MBEDTLS_PREFIX} AND NOT "$ENV{TAILRTC_MBEDTLS_PREFIX}" STREQUAL "")
+        list(APPEND MBEDTLS_HINTS "$ENV{TAILRTC_MBEDTLS_PREFIX}")
+    endif()
+    list(APPEND MBEDTLS_HINTS
+        "${CMAKE_CURRENT_SOURCE_DIR}/.deps/mbedtls-min"
+        /opt/homebrew/opt/mbedtls@3
+        /usr/local/opt/mbedtls@3
+        /opt/homebrew/opt/mbedtls
+        /usr/local/opt/mbedtls
+    )
+    set(MBEDTLS_PREFIX "")
+    foreach(_prefix IN LISTS MBEDTLS_HINTS)
+        if(EXISTS "${_prefix}/include/mbedtls/build_info.h")
+            file(STRINGS "${_prefix}/include/mbedtls/build_info.h" _mbed_ver REGEX "^#define[ \t]+MBEDTLS_VERSION_MAJOR[ \t]+3([^0-9]|$)")
+            if(_mbed_ver)
+                set(MBEDTLS_PREFIX "${_prefix}")
+                break()
+            endif()
+        endif()
+    endforeach()
+
+    if(MBEDTLS_PREFIX)
+        find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h PATHS "${MBEDTLS_PREFIX}/include" NO_DEFAULT_PATH)
+        if(TAILRTC_DTLS_SERVER_ONLY)
+            find_library(MBEDTLS_SRV_LIB mbedtls_srv PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
+            if(MBEDTLS_SRV_LIB)
+                set(MBEDTLS_SSL_LIB "${MBEDTLS_SRV_LIB}")
+            else()
+                find_library(MBEDTLS_LIB mbedtls PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
+                set(MBEDTLS_SSL_LIB "${MBEDTLS_LIB}")
+            endif()
         else()
             find_library(MBEDTLS_LIB mbedtls PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
             set(MBEDTLS_SSL_LIB "${MBEDTLS_LIB}")
         endif()
+        find_library(MBEDX509_LIB mbedx509 PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
+        find_library(MBEDCRYPTO_LIB mbedcrypto PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
     else()
-        find_library(MBEDTLS_LIB mbedtls PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
+        find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h
+            HINTS /opt/homebrew/opt/mbedtls@3/include /usr/local/opt/mbedtls@3/include /opt/homebrew/opt/mbedtls/include /usr/local/include)
+        find_library(MBEDTLS_LIB mbedtls HINTS /opt/homebrew/opt/mbedtls@3/lib /usr/local/opt/mbedtls@3/lib /opt/homebrew/opt/mbedtls/lib /usr/local/lib)
         set(MBEDTLS_SSL_LIB "${MBEDTLS_LIB}")
+        find_library(MBEDX509_LIB mbedx509 HINTS /opt/homebrew/opt/mbedtls@3/lib /usr/local/opt/mbedtls@3/lib /opt/homebrew/opt/mbedtls/lib /usr/local/lib)
+        find_library(MBEDCRYPTO_LIB mbedcrypto HINTS /opt/homebrew/opt/mbedtls@3/lib /usr/local/opt/mbedtls@3/lib /opt/homebrew/opt/mbedtls/lib /usr/local/lib)
     endif()
-    find_library(MBEDX509_LIB mbedx509 PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
-    find_library(MBEDCRYPTO_LIB mbedcrypto PATHS "${MBEDTLS_PREFIX}/lib" NO_DEFAULT_PATH)
 else()
-    find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h
-        HINTS /opt/homebrew/opt/mbedtls@3/include /usr/local/opt/mbedtls@3/include /opt/homebrew/opt/mbedtls/include /usr/local/include)
-    find_library(MBEDTLS_LIB mbedtls HINTS /opt/homebrew/opt/mbedtls@3/lib /usr/local/opt/mbedtls@3/lib /opt/homebrew/opt/mbedtls/lib /usr/local/lib)
-    set(MBEDTLS_SSL_LIB "${MBEDTLS_LIB}")
-    find_library(MBEDX509_LIB mbedx509 HINTS /opt/homebrew/opt/mbedtls@3/lib /usr/local/opt/mbedtls@3/lib /opt/homebrew/opt/mbedtls/lib /usr/local/lib)
-    find_library(MBEDCRYPTO_LIB mbedcrypto HINTS /opt/homebrew/opt/mbedtls@3/lib /usr/local/opt/mbedtls@3/lib /opt/homebrew/opt/mbedtls/lib /usr/local/lib)
+    message(FATAL_ERROR "Unsupported TAILRTC_CRYPTO_BACKEND: ${TAILRTC_CRYPTO_BACKEND}")
 endif()
 
 if(TAILRTC_ENABLE_SANITIZERS)
@@ -65,28 +72,39 @@ set(TAILRTC_SOURCES
     src/sdp.c
     src/sdp_answer.c
     src/ice_stun.c
-    src/dtls.c
     src/srtp_wrap.c
     src/rtp_rtcp.c
     src/bwe.c
     src/sctp.c
     src/sctp_data.c
     src/tailrtc.c
+    src/tailrtc_crypto.c
+    src/tailrtc_send.c
     src/tailrtc_transport.c
     src/tailrtc_media.c
 )
-if(WIN32)
-    list(APPEND TAILRTC_SOURCES src/cng_alt.c)
-elseif(APPLE)
-    list(APPEND TAILRTC_SOURCES src/apple_alt.c)
+if(TAILRTC_CRYPTO_BACKEND STREQUAL "openssl")
+    list(APPEND TAILRTC_SOURCES src/dtls_openssl.c)
+else()
+    list(APPEND TAILRTC_SOURCES src/dtls.c)
+    if(WIN32)
+        list(APPEND TAILRTC_SOURCES src/cng_alt.c)
+    elseif(APPLE)
+        list(APPEND TAILRTC_SOURCES src/apple_alt.c)
+    endif()
 endif()
 
 add_library(tailrtc STATIC ${TAILRTC_SOURCES})
 
 target_include_directories(tailrtc
     PUBLIC include
-    PRIVATE src ${MBEDTLS_INCLUDE_DIR}
+    PRIVATE src
 )
+if(TAILRTC_CRYPTO_BACKEND STREQUAL "openssl")
+    target_compile_definitions(tailrtc PUBLIC TAILRTC_CRYPTO_OPENSSL=1)
+else()
+    target_include_directories(tailrtc PRIVATE ${MBEDTLS_INCLUDE_DIR})
+endif()
 if(NOT MSVC)
     target_compile_options(tailrtc PRIVATE -Wall -Wextra -Werror)
 else()
@@ -105,7 +123,11 @@ if(UNIX AND NOT APPLE AND NOT TAILRTC_ENABLE_SANITIZERS)
         $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
     )
 endif()
-target_link_libraries(tailrtc PUBLIC ${MBEDTLS_SSL_LIB} ${MBEDX509_LIB} ${MBEDCRYPTO_LIB})
+if(TAILRTC_CRYPTO_BACKEND STREQUAL "openssl")
+    target_link_libraries(tailrtc PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+else()
+    target_link_libraries(tailrtc PUBLIC ${MBEDTLS_SSL_LIB} ${MBEDX509_LIB} ${MBEDCRYPTO_LIB})
+endif()
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(tailrtc PUBLIC pthread m)
@@ -119,10 +141,10 @@ if(TAILRTC_BUILD_TESTS)
     enable_testing()
     foreach(t test_sdp test_stun test_rtp_packetizer test_dtls_srtp test_bwe test_bwe_chaos test_sctp test_session)
         add_executable(${t} tests/${t}.c)
-        target_include_directories(${t} PRIVATE
-            src
-            ${MBEDTLS_INCLUDE_DIR}
-        )
+        target_include_directories(${t} PRIVATE src)
+        if(TAILRTC_CRYPTO_BACKEND STREQUAL "mbedtls")
+            target_include_directories(${t} PRIVATE ${MBEDTLS_INCLUDE_DIR})
+        endif()
         if(NOT MSVC)
             target_compile_options(${t} PRIVATE -Wall -Wextra -Werror)
         else()

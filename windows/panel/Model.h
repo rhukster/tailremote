@@ -24,7 +24,7 @@ struct Peer {
     bool operator==(const Peer &) const = default;
 };
 struct DirectAddress {
-    std::wstring label, url, shareUrl;
+    std::wstring label, url, shareUrl, qrUrl;
 };
 struct Snapshot {
     std::wstring name, networkError, url;
@@ -42,6 +42,7 @@ struct Snapshot {
     std::string updateState = "idle";
     std::string updateCurrent, updateAvailable;
     double updateProgress = 0.0;
+    std::vector<std::string> controllingPeerIds;
 };
 inline INTERNET_PORT apiPort() {
     static const INTERNET_PORT cached = []() -> INTERNET_PORT {
@@ -160,6 +161,11 @@ inline Snapshot fetch(std::optional<bool> setting) {
         }
     });
     s.connections = status.i32("connections", 0);
+    status["sessions"].forEachArray([&](tv::JsonVal sess) {
+        if (!sess.isObject()) return;
+        auto pid = sess.str("peerId");
+        if (!pid.empty()) s.controllingPeerIds.push_back(std::move(pid));
+    });
     s.login = status.boolean("launchAtLogin", false);
     s.remoteUnlock = status.boolean("remoteUnlock", s.remoteUnlock);
     if (auto d = status["direct"]; d.isObject()) {
@@ -172,6 +178,7 @@ inline Snapshot fetch(std::optional<bool> setting) {
                 wide(a.str("label")),
                 wide(a.str("url")),
                 wide(a.str("shareUrl")),
+                wide(a.str("qrUrl")),
             });
         });
     }

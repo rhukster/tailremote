@@ -1,6 +1,7 @@
 #include "I18n.h"
 #include "InstallerInternal.h"
-#include "Updater.h"
+#include "SetupError.h"
+#include "updater/Updater.h"
 #include "WinFs.h"
 #include <windows.h>
 #include <windowsx.h>
@@ -11,13 +12,14 @@
 #include <shobjidl.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cwchar>
 #include <optional>
 #include <thread>
-#include <vector>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -29,7 +31,7 @@ constexpr UINT kInstallDoneMsg = WM_APP + 1;
 
 enum ControlId {
     IdClose = 10, IdRemoteUnlock = 11, IdDesktopShortcut = 12, IdChangeDir = 13,
-    IdPrivacy = 14, IdAction = 15, IdLanguage = 16
+    IdPrivacy = 14, IdAction = 15
 };
 
 enum class Mode { Install, Uninstall };
@@ -45,13 +47,16 @@ std::wstring gInstallDir;
 std::wstring gErrorMsg;
 std::string gLang;
 HWND gWnd = nullptr, gHot = nullptr;
-HWND gCloseBtn = nullptr, gLangBtn = nullptr, gRemoteBtn = nullptr, gDesktopBtn = nullptr, gChangeBtn = nullptr,
+HWND gCloseBtn = nullptr, gRemoteBtn = nullptr, gDesktopBtn = nullptr, gChangeBtn = nullptr,
      gPrivacyBtn = nullptr, gActionBtn = nullptr;
 int gDpi = 96, gTextScale = 100;
 bool gDark = false, gHighContrast = false;
-COLORREF cBg, cCard, cLine, cInk, cMuted, cAccent, cAccentText, cTint, cBtnHover, cGood, cWarn;
+COLORREF cBg, cCard, cLine, cInk, cMuted, cAccent, cAccentText, cGood, cWarn;
 ComPtr<ID2D1Factory> gD2D;
 ComPtr<ID2D1DCRenderTarget> gRT;
+ComPtr<ID2D1Bitmap> gBrandBmp;
+UINT gBrandBmpPx = 0;
+bool gBrandBmpFailed = false;
 ComPtr<IDWriteFactory> gDW;
 ComPtr<IDWriteTextFormat> gFmtTitle, gFmtSub, gFmtRegular, gFmtSemi, gFmtSmall, gFmtMono;
 int px(int n) { return MulDiv(n, gDpi * gTextScale, 9600); }
@@ -75,6 +80,13 @@ ComPtr<ID2D1StrokeStyle> roundStroke() {
         D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
     gD2D->CreateStrokeStyle(props, nullptr, 0, &st);
     return st;
+}
+
+void discardResources() {
+    gBrandBmp.Reset();
+    gBrandBmpPx = 0;
+    gBrandBmpFailed = false;
+    gRT.Reset();
 }
 
 void ensureD2D() {
@@ -123,8 +135,6 @@ void initColors() {
     cLine = pick(COLOR_WINDOWTEXT, RGB(232, 234, 238), RGB(56, 56, 60));
     cAccent = pick(COLOR_HIGHLIGHT, RGB(52, 124, 243), RGB(66, 138, 255));
     cAccentText = RGB(255, 255, 255);
-    cTint = pick(COLOR_WINDOW, RGB(236, 243, 255), RGB(38, 50, 70));
-    cBtnHover = pick(COLOR_WINDOW, RGB(245, 246, 249), RGB(50, 50, 55));
     cGood = pick(COLOR_WINDOWTEXT, RGB(52, 199, 89), RGB(68, 214, 106));
     cWarn = pick(COLOR_WINDOWTEXT, RGB(214, 118, 24), RGB(245, 166, 62));
 }
@@ -179,22 +189,87 @@ void fillGradientButton(float x, float y, float w, float h, float r, COLORREF to
 }
 
 void drawText(const std::wstring &txt, IDWriteTextFormat *fmt, float x, float y, float w, float h,
-              COLORREF col, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+              COLORREF col, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING, bool wrap = false) {
     if (!fmt || txt.empty() || w <= 0 || h <= 0) return;
     ComPtr<IDWriteTextLayout> lo;
     if (FAILED(gDW->CreateTextLayout(txt.c_str(), UINT32(txt.size()), fmt, w, h, &lo))) return;
     lo->SetTextAlignment(align);
     lo->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    lo->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-    ComPtr<IDWriteInlineObject> ell;
-    gDW->CreateEllipsisTrimmingSign(fmt, &ell);
-    lo->SetTrimming(&trim, ell.Get());
+    lo->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (!wrap) {
+        DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        ComPtr<IDWriteInlineObject> ell;
+        gDW->CreateEllipsisTrimmingSign(fmt, &ell);
+        lo->SetTrimming(&trim, ell.Get());
+    }
     auto br = makeBrush(col);
     gRT->DrawTextLayout(D2D1::Point2F(x, y), lo.Get(), br.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+ComPtr<ID2D1Bitmap> loadBrandBitmap(UINT targetPx) {
+    if (!gRT || targetPx == 0) return {};
+    HMODULE mod = GetModuleHandleW(nullptr);
+    HRSRC grpRes = FindResourceW(mod, MAKEINTRESOURCEW(101), RT_GROUP_ICON);
+    if (!grpRes) return {};
+    HGLOBAL grpMem = LoadResource(mod, grpRes);
+    if (!grpMem) return {};
+    auto *grpBytes = static_cast<PBYTE>(LockResource(grpMem));
+    DWORD grpSize = SizeofResource(mod, grpRes);
+    if (!grpBytes || grpSize < 6) return {};
+    const uint16_t idCount = static_cast<uint16_t>(grpBytes[4]) | (static_cast<uint16_t>(grpBytes[5]) << 8);
+    if (idCount == 0 || grpSize < 6u + static_cast<size_t>(idCount) * 14u) return {};
+    int iconId = LookupIconIdFromDirectoryEx(grpBytes, TRUE, 256, 256, LR_DEFAULTCOLOR);
+    if (iconId <= 0) return {};
+    HRSRC iconRes = FindResourceW(mod, MAKEINTRESOURCEW(iconId), RT_ICON);
+    if (!iconRes) return {};
+    HGLOBAL iconMem = LoadResource(mod, iconRes);
+    if (!iconMem) return {};
+    auto *iconBytes = static_cast<BYTE *>(LockResource(iconMem));
+    DWORD iconSize = SizeofResource(mod, iconRes);
+    if (!iconBytes || iconSize < 8) return {};
+
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
+        return {};
+    ComPtr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(&stream)) || FAILED(stream->InitializeFromMemory(iconBytes, iconSize)))
+        return {};
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame)))
+        return {};
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                     nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+        return {};
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(converter.Get(), targetPx, targetPx, WICBitmapInterpolationModeHighQualityCubic)))
+        return {};
+    ComPtr<ID2D1Bitmap> bmp;
+    auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(gRT->CreateBitmapFromWicBitmap(scaler.Get(), &props, &bmp)))
+        return {};
+    return bmp;
+}
+
 void drawBrandIcon(float x, float y, float w, float h) {
+    UINT targetPx = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::lround(std::max(w, h))), 16, 256));
+    if (gBrandBmpPx != targetPx) {
+        gBrandBmp.Reset();
+        gBrandBmpPx = targetPx;
+        gBrandBmpFailed = false;
+    }
+    if (!gBrandBmp && !gBrandBmpFailed) {
+        gBrandBmp = loadBrandBitmap(targetPx);
+        gBrandBmpFailed = !gBrandBmp;
+    }
+    if (gBrandBmp) {
+        gRT->DrawBitmap(gBrandBmp.Get(), D2D1::RectF(x, y, x + w, y + h), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        return;
+    }
     fillGradientButton(x, y, w, h, pxf(10.0f), RGB(60, 132, 246), RGB(44, 114, 238));
     float cx = x + w * 0.5f, cy = y + h * 0.5f;
     auto br = makeBrush(cAccentText);
@@ -255,11 +330,6 @@ void layoutControls() {
     GetClientRect(gWnd, &cr);
     int cw = cr.right, ch = cr.bottom;
     MoveWindow(gCloseBtn, cw - px(44), px(14), px(30), px(30), TRUE);
-    MoveWindow(gLangBtn, cw - px(80), px(14), px(30), px(30), TRUE);
-    SetWindowTextW(gRemoteBtn, T(i18n::Key::InstRemoteUnlockOpt).c_str());
-    SetWindowTextW(gDesktopBtn, T(i18n::Key::InstDesktopShortcutOpt).c_str());
-    SetWindowTextW(gChangeBtn, T(i18n::Key::InstChangeFolder).c_str());
-    SetWindowTextW(gPrivacyBtn, T(i18n::Key::InstPrivacyLink).c_str());
     bool showOpts = (gMode == Mode::Install && gState == State::Ready);
     ShowWindow(gRemoteBtn, showOpts ? SW_SHOWNA : SW_HIDE);
     ShowWindow(gDesktopBtn, showOpts ? SW_SHOWNA : SW_HIDE);
@@ -311,29 +381,6 @@ void pickInstallFolder() {
     }
 }
 
-std::wstring quoteWin32Arg(const std::wstring &arg) {
-    std::wstring out = L"\"";
-    for (size_t i = 0; i < arg.size(); ++i) {
-        size_t bs = 0;
-        while (i < arg.size() && arg[i] == L'\\') {
-            ++bs;
-            ++i;
-        }
-        if (i == arg.size()) {
-            out.append(bs * 2, L'\\');
-            break;
-        } else if (arg[i] == L'"') {
-            out.append(bs * 2 + 1, L'\\');
-            out.push_back(L'"');
-        } else {
-            out.append(bs, L'\\');
-            out.push_back(arg[i]);
-        }
-    }
-    out.push_back(L'"');
-    return out;
-}
-
 bool isUserHostRunning() {
     auto checkMutex = [](const wchar_t *name) {
         HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, name);
@@ -366,34 +413,11 @@ void startWork() {
         bool ok = false;
         std::wstring err;
         if (isElevated()) {
-            ok = uninstall ? performUninstall(err) : performInstall(dir, svc, desk, err);
+            uint32_t code = 0;
+            ok = uninstall ? performUninstall(err, &code) : performInstall(dir, svc, desk, err, &code);
+            if (!ok && err.empty() && code != 0) err = tv::formatSetupError(code, uninstall);
         } else {
-            // Re-launch self elevated for the actual privileged install/uninstall step
-            std::wstring params = L"--setup --parent-pid " + std::to_wstring(GetCurrentProcessId());
-            if (!gSetupExe.empty()) params += L" --setup-exe " + quoteWin32Arg(gSetupExe);
-            if (!gPayloadDir.empty()) params += L" --payload-dir " + quoteWin32Arg(gPayloadDir);
-            params += uninstall
-                ? L" --run-uninstall"
-                : (L" --run-install " + quoteWin32Arg(dir) + L" " + (svc ? L"1 " : L"0 ") + (desk ? L"1" : L"0"));
-            SHELLEXECUTEINFOW sei{sizeof sei};
-            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-            sei.hwnd = owner;
-            sei.lpVerb = L"runas";
-            auto exe = selfPath();
-            sei.lpFile = exe.c_str();
-            sei.lpParameters = params.c_str();
-            sei.nShow = SW_HIDE;
-            if (!ShellExecuteExW(&sei)) {
-                DWORD code = GetLastError();
-                err = (code == ERROR_CANCELLED) ? L"CANCELLED" : L"Administrator approval required.";
-            } else if (sei.hProcess) {
-                WaitForSingleObject(sei.hProcess, 120000);
-                DWORD code = 1;
-                GetExitCodeProcess(sei.hProcess, &code);
-                CloseHandle(sei.hProcess);
-                ok = (code == 0);
-                if (!ok) err = L"Setup operation failed (code " + std::to_wstring(code) + L").";
-            }
+            ok = runElevatedSetupWorker(owner, uninstall, dir, svc, desk, err);
         }
         auto *errPtr = err.empty() ? nullptr : new std::wstring(err);
         if (!PostMessageW(owner, kInstallDoneMsg, ok ? 1 : 0, reinterpret_cast<LPARAM>(errPtr)))
@@ -460,11 +484,11 @@ void paintWindow() {
             drawText(msg, gFmtSemi.Get(), pxf(48.0f), pxf(158.0f), float(cw) - pxf(96.0f), pxf(26.0f), cGood,
                      DWRITE_TEXT_ALIGNMENT_CENTER);
         } else if (gState == State::Error) {
-            drawText(gErrorMsg, gFmtRegular.Get(), pxf(48.0f), pxf(158.0f), float(cw) - pxf(96.0f), pxf(26.0f), cWarn,
-                     DWRITE_TEXT_ALIGNMENT_CENTER);
+            drawText(gErrorMsg, gFmtRegular.Get(), pxf(48.0f), pxf(116.0f), float(cw) - pxf(96.0f), pxf(112.0f), cWarn,
+                     DWRITE_TEXT_ALIGNMENT_CENTER, true);
         }
 
-        gRT->EndDraw();
+        if (gRT->EndDraw() == D2DERR_RECREATE_TARGET) discardResources();
     }
 
     BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
@@ -507,23 +531,6 @@ void drawButtonItem(const DRAWITEMSTRUCT &d) {
         float cx = float(bw) * 0.5f, cy = float(bh) * 0.5f, rad = pxf(4.2f);
         gRT->DrawLine(D2D1::Point2F(cx - rad, cy - rad), D2D1::Point2F(cx + rad, cy + rad), br.Get(), pxf(1.3f), st.Get());
         gRT->DrawLine(D2D1::Point2F(cx + rad, cy - rad), D2D1::Point2F(cx - rad, cy + rad), br.Get(), pxf(1.3f), st.Get());
-    } else if (d.CtlID == IdLanguage) {
-        gRT->Clear(d2dColor(cBg));
-        if (hot || pressed) {
-            fillRoundRect(pxf(1.0f), pxf(1.0f), float(bw) - pxf(2.0f), float(bh) - pxf(2.0f), pxf(6.0f),
-                          pressed ? cTint : cBtnHover, cLine, 0.0f, 0.0f);
-        }
-        auto br = makeBrush((hot || pressed) ? cInk : cMuted);
-        auto st = roundStroke();
-        float cx = float(bw) * 0.5f, cy = float(bh) * 0.5f, rad = pxf(6.2f);
-        float sw = std::max(1.1f, pxf(1.15f));
-        gRT->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), br.Get(), sw);
-        gRT->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad * 0.48f, rad), br.Get(), sw);
-        gRT->DrawLine(D2D1::Point2F(cx - rad, cy), D2D1::Point2F(cx + rad, cy), br.Get(), sw, st.Get());
-        gRT->DrawLine(D2D1::Point2F(cx - rad * 0.84f, cy - rad * 0.48f),
-                      D2D1::Point2F(cx + rad * 0.84f, cy - rad * 0.48f), br.Get(), sw, st.Get());
-        gRT->DrawLine(D2D1::Point2F(cx - rad * 0.84f, cy + rad * 0.48f),
-                      D2D1::Point2F(cx + rad * 0.84f, cy + rad * 0.48f), br.Get(), sw, st.Get());
     } else if (d.CtlID == IdRemoteUnlock || d.CtlID == IdDesktopShortcut) {
         gRT->Clear(d2dColor(cCard));
         bool checked = (d.CtlID == IdRemoteUnlock) ? gOptRemoteUnlock : gOptDesktopShortcut;
@@ -550,7 +557,7 @@ void drawButtonItem(const DRAWITEMSTRUCT &d) {
                  DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
-    gRT->EndDraw();
+    if (gRT->EndDraw() == D2DERR_RECREATE_TARGET) discardResources();
     BitBlt(d.hDC, r.left, r.top, bw, bh, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
@@ -570,7 +577,6 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         DwmSetWindowAttribute(w, 33, &corner, sizeof corner);
 
         gCloseBtn = makeBtn(IdClose, L"");
-        gLangBtn = makeBtn(IdLanguage, L"");
         gRemoteBtn = makeBtn(IdRemoteUnlock, T(i18n::Key::InstRemoteUnlockOpt));
         gDesktopBtn = makeBtn(IdDesktopShortcut, T(i18n::Key::InstDesktopShortcutOpt));
         gChangeBtn = makeBtn(IdChangeDir, T(i18n::Key::InstChangeFolder));
@@ -615,7 +621,7 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             gState = State::Ready;
         } else {
             gState = State::Error;
-            gErrorMsg = err ? *err : L"Operation failed.";
+            gErrorMsg = err ? *err : (gMode == Mode::Uninstall ? L"Uninstall could not be completed." : L"Installation could not be completed.");
         }
         layoutControls();
         return 0;
@@ -625,27 +631,6 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         int id = LOWORD(a);
         if (id == IdClose && gState != State::Working) {
             DestroyWindow(w);
-            return 0;
-        }
-        if (id == IdLanguage) {
-            HMENU menu = CreatePopupMenu();
-            const auto &opts = i18n::allOptions();
-            std::vector<std::string> codes;
-            for (const auto &opt : opts) {
-                if (std::string_view(opt.code) == "system") continue;
-                codes.emplace_back(opt.code);
-                UINT flags = MF_STRING | (gLang == opt.code ? MF_CHECKED : MF_UNCHECKED);
-                AppendMenuW(menu, flags, 100 + codes.size(), opt.label);
-            }
-            RECT br{};
-            GetWindowRect(gLangBtn, &br);
-            int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
-                                       br.right, br.bottom + px(4), w, nullptr);
-            DestroyMenu(menu);
-            if (cmd > 100 && size_t(cmd - 101) < codes.size()) {
-                gLang = codes[size_t(cmd - 101)];
-                layoutControls();
-            }
             return 0;
         }
         if (id == IdRemoteUnlock && gState == State::Ready) {
@@ -684,6 +669,7 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         break;
     }
     case WM_DESTROY:
+        discardResources();
         PostQuitMessage(0);
         return 0;
     }
@@ -698,102 +684,11 @@ int installer::runInstaller(HINSTANCE instance, int show) {
     gVersion = i18n::toWide(tv::updater::currentVersion());
     gInstallDir = defaultInstallDir();
 
-    int argc = 0;
-    bool silent = false;
-    bool openPanelAfterSilent = false;
-    std::optional<bool> silentRemoteUnlock;
-    bool runInstallWorker = false, runUninstallWorker = false;
-    std::wstring workerDir = gInstallDir;
-    bool workerSvc = true, workerDesk = false;
-    bool fromBootstrap = false;
-    bool gotSetupExe = false;
-    bool gotPayloadDir = false;
-    if (LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        auto ieq = [](const wchar_t* a, const wchar_t* b) { return _wcsicmp(a, b) == 0; };
-        for (int i = 1; i < argc; ++i) {
-            std::wstring_view arg(argv[i]);
-            if (arg == L"--setup") continue;
-            else if (arg == L"--from-bootstrap" && i <= 2) fromBootstrap = true;
-            else if (arg == L"--setup-exe" && i + 1 < argc) {
-                ++i;
-                if (!gotSetupExe) { gSetupExe = argv[i]; gotSetupExe = true; }
-            } else if (arg == L"--payload-dir" && i + 1 < argc) {
-                ++i;
-                if (!gotPayloadDir) { gPayloadDir = argv[i]; gotPayloadDir = true; }
-            } else if (arg == L"--parent-pid" && i + 1 < argc) {
-                ++i;
-                if (!fromBootstrap) gSetupUiPid = wcstoul(argv[i], nullptr, 10);
-            } else if (arg == L"--uninstall") gMode = Mode::Uninstall;
-            else if (ieq(argv[i], L"/VERYSILENT") || ieq(argv[i], L"/SILENT") ||
-                     ieq(argv[i], L"/S") || ieq(argv[i], L"/quiet") || ieq(argv[i], L"/q") ||
-                     ieq(argv[i], L"--silent")) silent = true;
-            else if (arg == L"--open-panel") openPanelAfterSilent = true;
-            else if (arg == L"--remote-unlock") silentRemoteUnlock = true;
-            else if (arg == L"--no-remote-unlock") silentRemoteUnlock = false;
-            else if (arg == L"--lang" && i + 1 < argc) gLang = i18n::resolveLanguage(i18n::toUtf8(argv[++i]));
-            else if (arg == L"--run-uninstall" && !fromBootstrap) runUninstallWorker = true;
-            else if (arg == L"--run-install" && !fromBootstrap) {
-                runInstallWorker = true;
-                if (i + 1 < argc) workerDir = argv[++i];
-                if (i + 1 < argc) workerSvc = (std::wstring_view(argv[++i]) == L"1");
-                if (i + 1 < argc) workerDesk = (std::wstring_view(argv[++i]) == L"1");
-            }
-        }
-        LocalFree(argv);
-    }
-
-    if (runInstallWorker) {
-        std::wstring err;
-        bool ok = performInstall(workerDir, workerSvc, workerDesk, err);
+    InstallerLaunchArgs args = parseInstallerCommandLine(gInstallDir, gLang);
+    if (args.uninstall) gMode = Mode::Uninstall;
+    if (auto rc = runInstallerWorkerOrSilent(args, gInstallDir)) {
         CoUninitialize();
-        return ok ? 0 : 1;
-    }
-    if (runUninstallWorker) {
-        std::wstring err;
-        bool ok = performUninstall(err);
-        CoUninitialize();
-        return ok ? 0 : 1;
-    }
-    if (silent) {
-        if (!isElevated()) {
-            SHELLEXECUTEINFOW sei{sizeof sei};
-            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-            sei.lpVerb = L"runas";
-            auto exe = selfPath();
-            sei.lpFile = exe.c_str();
-            std::wstring elevParams = L"--setup --parent-pid " + std::to_wstring(GetCurrentProcessId());
-            if (!gSetupExe.empty()) elevParams += L" --setup-exe " + quoteWin32Arg(gSetupExe);
-            if (!gPayloadDir.empty()) elevParams += L" --payload-dir " + quoteWin32Arg(gPayloadDir);
-            elevParams += gMode == Mode::Uninstall ? L" --uninstall /VERYSILENT" : L" /VERYSILENT";
-            if (gMode == Mode::Install) {
-                if (openPanelAfterSilent) elevParams += L" --open-panel";
-                if (silentRemoteUnlock.has_value())
-                    elevParams += *silentRemoteUnlock ? L" --remote-unlock" : L" --no-remote-unlock";
-            }
-            sei.lpParameters = elevParams.c_str();
-            sei.nShow = SW_HIDE;
-            if (!ShellExecuteExW(&sei)) { CoUninitialize(); return 1; }
-            DWORD code = 1;
-            if (sei.hProcess) {
-                WaitForSingleObject(sei.hProcess, 120000);
-                GetExitCodeProcess(sei.hProcess, &code);
-                CloseHandle(sei.hProcess);
-            }
-            CoUninitialize();
-            return int(code);
-        }
-        std::wstring err;
-        bool installSvc = silentRemoteUnlock.value_or(isServiceInstalled());
-        bool ok = gMode == Mode::Uninstall ? performUninstall(err)
-                                           : performInstall(gInstallDir, installSvc, false, err);
-        if (ok && gMode == Mode::Install) {
-            auto app = tv::fs::join(gInstallDir, L"TailRemote.exe");
-            if (tv::fs::exists(app))
-                ShellExecuteW(nullptr, L"open", app.c_str(), openPanelAfterSilent ? nullptr : L"--tray",
-                              gInstallDir.c_str(), SW_SHOWNORMAL);
-        }
-        CoUninitialize();
-        return ok ? 0 : 1;
+        return *rc;
     }
 
     WNDCLASSW wc{};
@@ -832,8 +727,9 @@ int installer::runInstaller(HINSTANCE instance, int show) {
             DispatchMessageW(&msg);
         }
     }
+    discardResources();
     gFmtTitle.Reset(); gFmtSub.Reset(); gFmtRegular.Reset(); gFmtSemi.Reset(); gFmtSmall.Reset(); gFmtMono.Reset();
-    gRT.Reset(); gDW.Reset(); gD2D.Reset();
+    gDW.Reset(); gD2D.Reset();
     CoUninitialize();
     return 0;
 }

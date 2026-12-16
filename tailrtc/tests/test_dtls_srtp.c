@@ -1,14 +1,47 @@
+#if !defined(TAILRTC_CRYPTO_OPENSSL)
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
+#endif
 
 #include "tailrtc_internal.h"
 #include "test_common.h"
 
+#if defined(TAILRTC_CRYPTO_OPENSSL)
+#include <openssl/evp.h>
+#else
 #include <mbedtls/aes.h>
 #include <mbedtls/ecdh.h>
 #include <mbedtls/ecdsa.h>
 #include <mbedtls/ecp.h>
 #include <mbedtls/md.h>
+#endif
 #include <string.h>
+
+static void test_aes128_ctr(const uint8_t key[16],
+                            const uint8_t iv_in[16],
+                            const uint8_t *in,
+                            uint8_t *out,
+                            size_t len)
+{
+    uint8_t iv[16];
+    memcpy(iv, iv_in, sizeof(iv));
+#if defined(TAILRTC_CRYPTO_OPENSSL)
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    CHECK(ctx != NULL);
+    int outl = 0;
+    CHECK(EVP_EncryptInit_ex2(ctx, EVP_aes_128_ctr(), key, iv, NULL) == 1);
+    CHECK(EVP_EncryptUpdate(ctx, out, &outl, in, (int)len) == 1);
+    CHECK(outl == (int)len);
+    EVP_CIPHER_CTX_free(ctx);
+#else
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    CHECK(mbedtls_aes_setkey_enc(&aes, key, 128) == 0);
+    uint8_t sb[16] = {0};
+    size_t nc = 0;
+    CHECK(mbedtls_aes_crypt_ctr(&aes, len, &nc, iv, sb, in, out) == 0);
+    mbedtls_aes_free(&aes);
+#endif
+}
 
 typedef struct pipe_q_s {
     uint8_t pkts[32][1600];
@@ -186,7 +219,28 @@ static void test_fragmented_client_hello(int coalesced)
         }
         while (c_to_s.tail < c_to_s.head) {
             int idx = c_to_s.tail++ % 32;
-            int r = tailrtc_dtls_feed_packet(server, c_to_s.pkts[idx], c_to_s.lens[idx], &server_keys);
+            uint8_t *pkt = c_to_s.pkts[idx];
+            size_t plen = c_to_s.lens[idx];
+            size_t off = 0;
+            while (off + 13u <= plen) {
+                uint16_t epoch = (uint16_t)(((uint16_t)pkt[off + 3u] << 8) | pkt[off + 4u]);
+                uint16_t rlen = (uint16_t)(((uint16_t)pkt[off + 11u] << 8) | pkt[off + 12u]);
+                if (13u + rlen > plen - off) break;
+                if (epoch == 0u) {
+                    uint64_t rseq = ((uint64_t)pkt[off + 5u] << 40) | ((uint64_t)pkt[off + 6u] << 32) |
+                                    ((uint64_t)pkt[off + 7u] << 24) | ((uint64_t)pkt[off + 8u] << 16) |
+                                    ((uint64_t)pkt[off + 9u] << 8)  | (uint64_t)pkt[off + 10u];
+                    rseq++;
+                    pkt[off + 5u]  = (uint8_t)((rseq >> 40) & 0xFFu);
+                    pkt[off + 6u]  = (uint8_t)((rseq >> 32) & 0xFFu);
+                    pkt[off + 7u]  = (uint8_t)((rseq >> 24) & 0xFFu);
+                    pkt[off + 8u]  = (uint8_t)((rseq >> 16) & 0xFFu);
+                    pkt[off + 9u]  = (uint8_t)((rseq >> 8)  & 0xFFu);
+                    pkt[off + 10u] = (uint8_t)(rseq & 0xFFu);
+                }
+                off += 13u + rlen;
+            }
+            int r = tailrtc_dtls_feed_packet(server, pkt, plen, &server_keys);
             CHECK(r >= 0);
             if (r == 1) server_done = 1;
         }
@@ -298,26 +352,14 @@ static void test_rfc3711_known_answer_vector(void)
     iv[14] = 0; iv[15] = 0;
     iv[4] ^= 0xCAu; iv[5] ^= 0xFEu; iv[6] ^= 0xBAu; iv[7] ^= 0xBEu; /* SSRC */
     iv[12] ^= 0x12u; iv[13] ^= 0x34u;                                /* seq (ROC=0) */
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    CHECK(mbedtls_aes_setkey_enc(&aes, exp_k_e, 128) == 0);
-    uint8_t sb[16] = {0};
-    size_t nc = 0;
-    CHECK(mbedtls_aes_crypt_ctr(&aes, sizeof(plain_payload), &nc, iv, sb,
-                                expected + 12, expected + 12) == 0);
-    mbedtls_aes_free(&aes);
+    test_aes128_ctr(exp_k_e, iv, expected + 12, expected + 12, sizeof(plain_payload));
 
     /* Independent RFC 3711 §4.2.1 HMAC-SHA1-80 using Appendix B.3 expected k_a */
-    uint8_t roc_be[4] = {0, 0, 0, 0};
+    uint8_t auth_in[132];
+    memcpy(auth_in, expected, (size_t)pkt_len);
+    memset(auth_in + pkt_len, 0, 4);
     uint8_t digest[20];
-    mbedtls_md_context_t md;
-    mbedtls_md_init(&md);
-    CHECK(mbedtls_md_setup(&md, mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), 1) == 0);
-    CHECK(mbedtls_md_hmac_starts(&md, exp_k_a, sizeof(exp_k_a)) == 0);
-    CHECK(mbedtls_md_hmac_update(&md, expected, (size_t)pkt_len) == 0);
-    CHECK(mbedtls_md_hmac_update(&md, roc_be, 4) == 0);
-    CHECK(mbedtls_md_hmac_finish(&md, digest) == 0);
-    mbedtls_md_free(&md);
+    CHECK(tailrtc_hmac_sha1(exp_k_a, sizeof(exp_k_a), auth_in, (size_t)pkt_len + 4u, digest) == 0);
     memcpy(expected + pkt_len, digest, 10);
 
     /* Compare our tailrtc_srtp_protect_rtp output byte-for-byte with Appendix B.3 reference */
@@ -608,14 +650,7 @@ static void test_srtp_rfc3711_edge_cases(const tailrtc_srtp_keys_t *tx_keys,
         memcpy(iv, tx_keys->local_key + 16, 14);
         iv[7] ^= 0x04u; /* SRTCP auth key label */
         iv[14] = 0; iv[15] = 0;
-        mbedtls_aes_context aes;
-        mbedtls_aes_init(&aes);
-        CHECK(mbedtls_aes_setkey_enc(&aes, tx_keys->local_key, 128) == 0);
-        size_t nc_off = 0;
-        uint8_t stream_blk[16];
-        memset(stream_blk, 0, sizeof(stream_blk));
-        CHECK(mbedtls_aes_crypt_ctr(&aes, sizeof(k_a_rtcp), &nc_off, iv, stream_blk, zeros, k_a_rtcp) == 0);
-        mbedtls_aes_free(&aes);
+        test_aes128_ctr(tx_keys->local_key, iv, zeros, k_a_rtcp, sizeof(k_a_rtcp));
 
         uint8_t plain_rtcp[64];
         memset(plain_rtcp, 0, sizeof(plain_rtcp));
@@ -625,9 +660,7 @@ static void test_srtp_rfc3711_edge_cases(const tailrtc_srtp_keys_t *tx_keys,
         /* E=0, index=1 */
         plain_rtcp[24] = 0x00; plain_rtcp[25] = 0x00; plain_rtcp[26] = 0x00; plain_rtcp[27] = 0x01;
         uint8_t hmac_full[20];
-        const mbedtls_md_info_t *sha1 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
-        CHECK(sha1 != NULL);
-        CHECK(mbedtls_md_hmac(sha1, k_a_rtcp, sizeof(k_a_rtcp), plain_rtcp, 28, hmac_full) == 0);
+        CHECK(tailrtc_hmac_sha1(k_a_rtcp, sizeof(k_a_rtcp), plain_rtcp, 28, hmac_full) == 0);
         memcpy(plain_rtcp + 28, hmac_full, 10);
         int plain_rtcp_len = 38;
         CHECK(tailrtc_srtp_unprotect_rtcp(rx, plain_rtcp, &plain_rtcp_len) == 0);
@@ -639,6 +672,7 @@ static void test_srtp_rfc3711_edge_cases(const tailrtc_srtp_keys_t *tx_keys,
     tailrtc_srtp_destroy(rx);
 }
 
+#if !defined(TAILRTC_CRYPTO_OPENSSL)
 static int test_prng(void *ctx, unsigned char *buf, size_t len)
 {
     uint64_t *state = (uint64_t *)ctx;
@@ -653,9 +687,7 @@ static int test_prng(void *ctx, unsigned char *buf, size_t len)
     return 0;
 }
 
-/* Regression test: a long-lived P-256 keypair must remain usable for ECDSA,
- * ECDH, check_pub_priv, and ecdsa_from_keypair after >32 other keypairs are
- * generated (no fixed-size global cache eviction). */
+/* Verify a long-lived P-256 keypair remains usable after >32 other keypairs are generated. */
 static void test_p256_keypair_lifetime_beyond_32(void)
 {
     uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
@@ -719,6 +751,7 @@ static void test_p256_keypair_lifetime_beyond_32(void)
     mbedtls_ecp_keypair_free(&peer);
     mbedtls_ecp_keypair_free(&k0);
 }
+#endif
 
 int main(void)
 {
@@ -808,8 +841,10 @@ int main(void)
     /* 6. RFC 3711 SRTP/SRTCP comprehensive edge cases */
     test_srtp_rfc3711_edge_cases(&server_keys, &client_keys);
 
+#if !defined(TAILRTC_CRYPTO_OPENSSL)
     /* 7. P-256 keypair lifetime beyond 32 generated keypairs */
     test_p256_keypair_lifetime_beyond_32();
+#endif
 
     printf("test_dtls_srtp: PASS\n");
     return 0;

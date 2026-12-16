@@ -937,6 +937,283 @@ static void test_initial_rtt_bwe_start(void)
     CHECK(bwe.target_bps == 4000000u);
 }
 
+typedef struct {
+    uint32_t phase1_end_target_bps;
+    uint32_t phase2_peak_target_bps;
+    uint32_t phase2_end_target_bps;
+    double phase2_peak_q_ms;
+    uint32_t phase2_sent_pkts;
+    uint32_t phase2_lost_pkts;
+} wan_sim_res_t;
+
+static void run_two_phase_link_sim(double rtt_ms,
+                                   double cap_bps,
+                                   double queue_max_ms,
+                                   uint32_t max_bps,
+                                   double phase1_sec,
+                                   double phase1_demand_bps,
+                                   double phase2_sec,
+                                   double phase2_demand_bps,
+                                   wan_sim_res_t *out)
+{
+    tailrtc_bwe_t bwe;
+    tailrtc_bwe_init(&bwe, 300000u, max_bps);
+    uint32_t init_bps = 0;
+    tailrtc_bwe_on_initial_rtt(&bwe, rtt_ms, &init_bps);
+    tailrtc_bwe_on_rtt(&bwe, rtt_ms, 1000000LL);
+
+    const int64_t frame_us = 16667LL;
+    const int64_t one_way_us = (int64_t)(rtt_ms * 500.0);
+    const double qmax_us = queue_max_ms * 1000.0;
+    const int p1_frames = (int)(phase1_sec * 60.0);
+    const int total_frames = p1_frames + (int)(phase2_sec * 60.0);
+
+    typedef struct { uint16_t seq; int64_t recv_us; uint8_t valid; } rx_slot_t;
+    typedef struct { int64_t deliver_us; size_t len; uint8_t buf[2048]; } fb_item_t;
+    static rx_slot_t rx_ring[4096];
+    static fb_item_t fb_q[64];
+    memset(rx_ring, 0, sizeof(rx_ring));
+    memset(fb_q, 0, sizeof(fb_q));
+
+    int fb_head = 0, fb_tail = 0;
+    int64_t now_us = 1000000LL;
+    int64_t queue_drain_us = now_us;
+    int64_t last_fb_us = now_us;
+    uint16_t next_seq = 1u;
+    uint16_t next_fb_seq = 1u;
+    uint16_t highest_rx_seq = 0u;
+    int has_rx = 0;
+    uint8_t fb_cnt = 0u;
+    double byte_credit = 0.0;
+
+    memset(out, 0, sizeof(*out));
+
+    for (int f = 0; f < total_frames; f++) {
+        now_us += frame_us;
+
+        /* Deliver ready TWCC feedback packets */
+        while (fb_head != fb_tail && fb_q[fb_head].deliver_us <= now_us) {
+            uint32_t new_bps = 0;
+            CHECK(tailrtc_bwe_on_twcc_feedback(&bwe,
+                                               fb_q[fb_head].buf,
+                                               fb_q[fb_head].len,
+                                               fb_q[fb_head].deliver_us,
+                                               &new_bps) >= 0);
+            fb_head = (fb_head + 1) & 63;
+        }
+
+        int in_p2 = (f >= p1_frames);
+        double demand = in_p2 ? phase2_demand_bps : phase1_demand_bps;
+        double send_bps = (demand < (double)bwe.target_bps) ? demand : (double)bwe.target_bps;
+        byte_credit += send_bps * ((double)frame_us / 1e6) / 8.0;
+        uint32_t frame_bytes = (uint32_t)byte_credit;
+        byte_credit -= (double)frame_bytes;
+
+        uint32_t npkts = (frame_bytes + 1199u) / 1200u;
+        for (uint32_t k = 0; k < npkts; k++) {
+            uint16_t sz = (frame_bytes > 1200u) ? 1200u : (uint16_t)frame_bytes;
+            frame_bytes -= sz;
+            int64_t send_us = now_us + (npkts > 1u ? (int64_t)k * 4000LL / (int64_t)npkts : 0LL);
+            uint16_t seq = next_seq++;
+            tailrtc_bwe_on_packet_sent(&bwe, seq, send_us, sz, 0);
+            if (in_p2) out->phase2_sent_pkts++;
+
+            if (queue_drain_us < send_us) queue_drain_us = send_us;
+            int64_t q_wait_us = queue_drain_us - send_us;
+            int64_t ser_us = (int64_t)(((double)sz * 8.0 * 1e6) / cap_bps);
+            if (ser_us < 1LL) ser_us = 1LL;
+            if ((double)(q_wait_us + ser_us) > qmax_us) {
+                rx_ring[seq & 4095u].valid = 0;
+                if (in_p2) out->phase2_lost_pkts++;
+                continue;
+            }
+            queue_drain_us += ser_us;
+            double q_ms = (double)(queue_drain_us - send_us) / 1000.0;
+            if (in_p2 && q_ms > out->phase2_peak_q_ms) out->phase2_peak_q_ms = q_ms;
+
+            int64_t recv_us = queue_drain_us + one_way_us;
+            rx_ring[seq & 4095u].seq = seq;
+            rx_ring[seq & 4095u].recv_us = recv_us;
+            rx_ring[seq & 4095u].valid = 1;
+            if (!has_rx || (int16_t)(seq - highest_rx_seq) > 0) {
+                has_rx = 1;
+                highest_rx_seq = seq;
+            }
+        }
+
+        if (f == p1_frames - 1) {
+            out->phase1_end_target_bps = bwe.target_bps;
+        }
+        if (in_p2 && bwe.target_bps > out->phase2_peak_target_bps) {
+            out->phase2_peak_target_bps = bwe.target_bps;
+        }
+
+        /* Emit TWCC feedback every 50 ms for packets arrived by now_us */
+        if (has_rx && (now_us - last_fb_us) >= 50000LL) {
+            uint16_t end_seq = next_fb_seq;
+            uint16_t count = 0u;
+            uint16_t span = (uint16_t)(highest_rx_seq - next_fb_seq + 1u);
+            if (span > 256u) span = 256u;
+            int64_t first_recv_us = 0;
+            int found_any = 0;
+            for (uint16_t i = 0; i < span; i++) {
+                uint16_t s = (uint16_t)(next_fb_seq + i);
+                rx_slot_t *sl = &rx_ring[s & 4095u];
+                if (sl->valid && sl->seq == s && sl->recv_us <= now_us) {
+                    if (!found_any) {
+                        first_recv_us = sl->recv_us;
+                        found_any = 1;
+                    }
+                    count = (uint16_t)(i + 1u);
+                    end_seq = (uint16_t)(s + 1u);
+                }
+            }
+            if (found_any && count > 0u) {
+                int next_tail = (fb_tail + 1) & 63;
+                if (next_tail != fb_head) {
+                    uint8_t *buf = fb_q[fb_tail].buf;
+                    size_t pos = 0;
+                    uint32_t ref_64ms = (uint32_t)(first_recv_us / 64000LL);
+                    buf[pos++] = 0x8Fu;
+                    buf[pos++] = 205u;
+                    pos += 2;
+                    wr_be32(buf + pos, 0x11111111u); pos += 4;
+                    wr_be32(buf + pos, 0x22222222u); pos += 4;
+                    wr_be16(buf + pos, next_fb_seq); pos += 2;
+                    wr_be16(buf + pos, count);       pos += 2;
+                    buf[pos++] = (uint8_t)((ref_64ms >> 16) & 0xFFu);
+                    buf[pos++] = (uint8_t)((ref_64ms >> 8) & 0xFFu);
+                    buf[pos++] = (uint8_t)(ref_64ms & 0xFFu);
+                    buf[pos++] = fb_cnt++;
+
+                    uint8_t syms[256];
+                    int16_t deltas[256];
+                    int64_t prev_r = (int64_t)ref_64ms * 64000LL;
+                    for (uint16_t i = 0; i < count; i++) {
+                        uint16_t s = (uint16_t)(next_fb_seq + i);
+                        rx_slot_t *sl = &rx_ring[s & 4095u];
+                        if (!sl->valid || sl->seq != s || sl->recv_us > now_us) {
+                            syms[i] = 0u;
+                            deltas[i] = 0;
+                        } else {
+                            int64_t d = (sl->recv_us - prev_r) / 250LL;
+                            if (d >= 0 && d <= 255) {
+                                syms[i] = 1u;
+                                deltas[i] = (int16_t)d;
+                                prev_r += d * 250LL;
+                            } else {
+                                if (d < -32768) d = -32768;
+                                if (d > 32767) d = 32767;
+                                syms[i] = 2u;
+                                deltas[i] = (int16_t)d;
+                                prev_r += d * 250LL;
+                            }
+                        }
+                    }
+                    for (uint16_t i = 0; i < count; i += 7u) {
+                        uint16_t chunk = 0xC000u;
+                        for (uint16_t j = 0; j < 7u && (i + j) < count; j++) {
+                            chunk |= (uint16_t)((syms[i + j] & 3u) << (12u - 2u * j));
+                        }
+                        wr_be16(buf + pos, chunk); pos += 2;
+                    }
+                    for (uint16_t i = 0; i < count; i++) {
+                        if (syms[i] == 1u) {
+                            buf[pos++] = (uint8_t)deltas[i];
+                        } else if (syms[i] == 2u) {
+                            wr_be16(buf + pos, (uint16_t)deltas[i]); pos += 2;
+                        }
+                    }
+                    while ((pos & 3u) != 0u) buf[pos++] = 0u;
+                    wr_be16(buf + 2, (uint16_t)((pos / 4u) - 1u));
+                    fb_q[fb_tail].len = pos;
+                    fb_q[fb_tail].deliver_us = now_us + one_way_us;
+                    fb_tail = next_tail;
+                }
+                next_fb_seq = end_seq;
+                last_fb_us = now_us;
+            }
+        }
+    }
+
+    out->phase2_end_target_bps = bwe.target_bps;
+}
+
+static void test_wan_app_limited_burst_and_lan_ramp(void)
+{
+    tailrtc_bwe_t rtt_bwe;
+    tailrtc_bwe_init(&rtt_bwe, 300000u, 60000000u);
+    tailrtc_bwe_on_rtt(&rtt_bwe, 0.0, 1000000LL);
+    tailrtc_bwe_on_rtt(&rtt_bwe, -5.0, 1000000LL);
+    tailrtc_bwe_on_rtt(&rtt_bwe, 0.0 / 0.0, 1000000LL);
+    CHECK(rtt_bwe.rtt_ms == 0.0 && rtt_bwe.min_rtt_ms == 0.0);
+    tailrtc_bwe_on_rtt(&rtt_bwe, 5.0, 1000000LL);
+    CHECK(rtt_bwe.rtt_ms == 5.0 && rtt_bwe.min_rtt_ms == 5.0);
+    tailrtc_bwe_on_rtt(&rtt_bwe, 210.0, 3000000LL);
+    CHECK(rtt_bwe.rtt_ms == 210.0 && rtt_bwe.min_rtt_ms == 5.0);
+    tailrtc_bwe_on_rtt(&rtt_bwe, 120.0, 6000000LL);
+    CHECK(rtt_bwe.min_rtt_ms == 5.0);
+    tailrtc_bwe_on_rtt(&rtt_bwe, 120.0, 11000000LL);
+    CHECK(rtt_bwe.rtt_ms == 120.0 && rtt_bwe.min_rtt_ms == 120.0);
+    tailrtc_bwe_on_rtt(&rtt_bwe, 6.0, 12000000LL);
+    CHECK(rtt_bwe.rtt_ms == 6.0 && rtt_bwe.min_rtt_ms == 6.0);
+
+    /* LAN (5 ms) -> DERP/WAN (120 ms) path transition ages out stale LAN min_rtt
+     * and enforces WAN app_cap before a sudden burst. */
+    {
+        tailrtc_bwe_t tr;
+        tailrtc_bwe_init(&tr, 300000u, 60000000u);
+        uint32_t init_bps = 0;
+        tailrtc_bwe_on_initial_rtt(&tr, 5.0, &init_bps);
+        CHECK(tr.min_rtt_ms == 5.0);
+        int64_t t_us = 1000000LL;
+        uint16_t seq = 1;
+        for (int sec = 0; sec < 14; sec++) {
+            tailrtc_bwe_on_rtt(&tr, 120.0, t_us);
+            for (int f = 0; f < 20; f++) {
+                int64_t send_us = t_us + (int64_t)f * 50000LL;
+                uint16_t s0 = seq;
+                uint8_t deltas[8];
+                for (int p = 0; p < 8; p++) {
+                    tailrtc_bwe_on_packet_sent(&tr, seq++, send_us + p * 400LL, 1200u, 0);
+                    deltas[p] = (p == 0) ? 0u : 2u; /* ~500 us spacing */
+                }
+                uint8_t fb[128];
+                uint32_t ref_64ms = (uint32_t)((send_us + 60000LL) / 64000LL);
+                size_t flen = build_twcc_rl_small(fb, s0, 8, ref_64ms, (uint8_t)(sec * 20 + f), deltas);
+                uint32_t out_bps = 0;
+                tailrtc_bwe_on_twcc_feedback(&tr, fb, flen, send_us + 120000LL, &out_bps);
+            }
+            t_us += 1000000LL;
+        }
+        CHECK(tr.min_rtt_ms >= 100.0);
+        CHECK(tr.target_bps <= 24000000u);
+    }
+
+    /* 107 ms WAN (22 Mbps bottleneck, 150 ms buffer): 10 s app-limited 12 Mbps,
+     * then sudden 60 Mbps CBR burst for 5 s. */
+    wan_sim_res_t wan;
+    run_two_phase_link_sim(107.0, 22e6, 150.0, 60000000u,
+                           10.0, 12e6, 5.0, 60e6, &wan);
+
+    /* High-capacity 107 ms WAN (50 Mbps): ramps when video demands it */
+    wan_sim_res_t wan_hi;
+    run_two_phase_link_sim(107.0, 50e6, 150.0, 60000000u,
+                           5.0, 12e6, 5.0, 45e6, &wan_hi);
+
+    /* LAN (5 ms RTT, 100 Mbps): fast ramp preserved */
+    wan_sim_res_t lan;
+    run_two_phase_link_sim(5.0, 100e6, 150.0, 60000000u,
+                           4.0, 12e6, 3.0, 60e6, &lan);
+
+    CHECK(wan.phase1_end_target_bps <= 27000000u);
+    CHECK(wan.phase2_lost_pkts <= 25u);
+    CHECK(wan.phase2_peak_q_ms < 150.0);
+    CHECK(wan_hi.phase2_end_target_bps >= 35000000u);
+    CHECK(lan.phase1_end_target_bps >= 45000000u);
+    CHECK(lan.phase2_end_target_bps >= 50000000u);
+}
+
 int main(void)
 {
     test_twcc_malformed_and_truncated();
@@ -952,6 +1229,7 @@ int main(void)
     test_semi_idle_occluded_space_app_nap();
     test_semi_idle_slow_204_to_200_bottleneck();
     test_initial_rtt_bwe_start();
+    test_wan_app_limited_burst_and_lan_ramp();
     printf("test_bwe: PASS\n");
     return 0;
 }

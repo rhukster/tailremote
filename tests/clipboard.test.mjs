@@ -1,289 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { installTransfer } from '../web/transfer.js';
-
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-async function flushMicrotasks(turns = 8) {
-  for (let i = 0; i < turns; i++) {
-    await Promise.resolve();
-  }
-}
-
-function makeClassList() {
-  const set = new Set();
-  return {
-    add: (...cs) => cs.forEach((c) => set.add(c)),
-    remove: (...cs) => cs.forEach((c) => set.delete(c)),
-    contains: (c) => set.has(c),
-    toggle(c, force) {
-      if (force === undefined) {
-        if (set.has(c)) { set.delete(c); return false; }
-        set.add(c);
-        return true;
-      }
-      if (force) set.add(c);
-      else set.delete(c);
-      return Boolean(force);
-    },
-  };
-}
-
-function makeElement(id = '') {
-  return {
-    id,
-    hidden: true,
-    textContent: '',
-    onclick: null,
-    offsetWidth: 0,
-    offsetHeight: 0,
-    style: {},
-    dataset: {},
-    classList: makeClassList(),
-    setAttribute() {},
-    querySelectorAll: () => [],
-    closest: () => null,
-    append() {},
-    click() {},
-    remove() {},
-    replaceChildren() {},
-    focus() {},
-  };
-}
-
-function createFakeClock() {
-  let now = 1000;
-  let nextId = 1;
-  const timers = new Map();
-  const origSetTimeout = globalThis.setTimeout;
-  const origClearTimeout = globalThis.clearTimeout;
-  const origPerf = globalThis.performance;
-
-  globalThis.performance = { now: () => now };
-  globalThis.setTimeout = (fn, delay = 0) => {
-    const id = nextId++;
-    timers.set(id, { fn, runAt: now + Math.max(0, Number(delay) || 0) });
-    return id;
-  };
-  globalThis.clearTimeout = (id) => {
-    timers.delete(id);
-  };
-
-  async function advance(ms) {
-    const target = now + ms;
-    while (true) {
-      let earliestId = null;
-      let earliestAt = Infinity;
-      for (const [id, entry] of timers.entries()) {
-        if (entry.runAt <= target && entry.runAt < earliestAt) {
-          earliestAt = entry.runAt;
-          earliestId = id;
-        }
-      }
-      if (earliestId === null) break;
-      const entry = timers.get(earliestId);
-      timers.delete(earliestId);
-      now = entry.runAt;
-      entry.fn();
-      await flushMicrotasks();
-    }
-    now = target;
-    await flushMicrotasks();
-  }
-
-  function restore() {
-    timers.clear();
-    globalThis.setTimeout = origSetTimeout;
-    globalThis.clearTimeout = origClearTimeout;
-    globalThis.performance = origPerf;
-  }
-
-  return { advance, restore };
-}
-
-function createClipboardHarness({ session = { id: 'sess-A' } } = {}) {
-  const windowListeners = new Map();
-  const docListeners = new Map();
-  const stageListeners = new Map();
-  const add = (map, type, fn) => {
-    if (!map.has(type)) map.set(type, new Set());
-    map.get(type).add(fn);
-  };
-  const emit = (map, type, ev = {}) => {
-    for (const fn of map.get(type) ?? []) fn(ev);
-  };
-
-  const els = new Map([
-    ['transferToast', makeElement('transferToast')],
-    ['transferToastText', makeElement('transferToastText')],
-    ['transferToastAction', makeElement('transferToastAction')],
-    ['transferToastDismiss', makeElement('transferToastDismiss')],
-    ['transferQueue', makeElement('transferQueue')],
-    ['transferQueueTitle', makeElement('transferQueueTitle')],
-    ['transferQueueList', makeElement('transferQueueList')],
-    ['transferQueueToggle', makeElement('transferQueueToggle')],
-    ['dropDock', makeElement('dropDock')],
-    ['dropCursorBadge', makeElement('dropCursorBadge')],
-    ['dropCursorLabel', makeElement('dropCursorLabel')],
-  ]);
-
-  let focused = true;
-  let docHidden = false;
-  let currentSession = session;
-
-  globalThis.window = {
-    innerWidth: 1280,
-    innerHeight: 720,
-    addEventListener: (type, fn) => add(windowListeners, type, fn),
-    removeEventListener() {},
-  };
-  globalThis.document = {
-    get hidden() { return docHidden; },
-    hasFocus: () => focused,
-    getElementById: (id) => els.get(id) || null,
-    addEventListener: (type, fn) => add(docListeners, type, fn),
-    removeEventListener() {},
-    createElement: (tag) => makeElement(tag),
-    createDocumentFragment: () => makeElement('frag'),
-    body: { append() {} },
-  };
-  globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
-
-  let localText = '';
-  let localItems = null;
-  const writeCalls = [];
-  let writeHandler = async (text) => {
-    localText = text;
-  };
-
-  Object.defineProperty(globalThis, 'navigator', {
-    configurable: true,
-    value: {
-      clipboard: {
-        async read() {
-          if (localItems !== null) return localItems;
-          return [];
-        },
-        async readText() {
-          return localText;
-        },
-        async writeText(text) {
-          writeCalls.push(text);
-          return writeHandler(text);
-        },
-      },
-    },
-  });
-
-  const fetchCalls = [];
-  let fetchHandler = async (url, init) => {
-    const body = init?.body ? JSON.parse(init.body) : undefined;
-    return {
-      ok: true,
-      status: 200,
-      async text() {
-        return JSON.stringify(init?.method === 'GET' ? { text: '' } : {});
-      },
-      _parsed: body,
-    };
-  };
-
-  globalThis.fetch = async (url, init = {}) => {
-    const record = {
-      url,
-      method: init.method || 'GET',
-      body: init.body ? JSON.parse(init.body) : undefined,
-      signal: init.signal,
-    };
-    fetchCalls.push(record);
-    return fetchHandler(url, init, record);
-  };
-
-  const xhrCalls = [];
-  let xhrHandler = null;
-  globalThis.XMLHttpRequest = class MockXHR {
-    constructor() {
-      this.headers = {};
-      this.upload = {};
-      this.status = 200;
-      this.responseText = '';
-    }
-    open(method, url) {
-      this.method = method;
-      this.url = url;
-    }
-    setRequestHeader(k, v) {
-      this.headers[k] = v;
-    }
-    send(body) {
-      const record = { method: this.method, url: this.url, headers: { ...this.headers }, body };
-      xhrCalls.push(record);
-      const name = decodeURIComponent(this.headers['X-Filename'] || 'file');
-      const tid = this.headers['X-Transfer-Id'] || 'tr-mock';
-      const complete = () => {
-        this.status = 200;
-        this.responseText = JSON.stringify({ name, path: `${tid}/${name}` });
-        this.onload?.();
-      };
-      if (xhrHandler) {
-        xhrHandler(record, complete, this);
-      } else {
-        queueMicrotask(complete);
-      }
-    }
-    abort() {
-      queueMicrotask(() => this.onabort?.());
-    }
-  };
-
-  const stage = makeElement('stage');
-  stage.addEventListener = (type, fn) => add(stageListeners, type, fn);
-  stage.removeEventListener = () => {};
-  const transfer = installTransfer({
-    stage,
-    zoom: { frame: { left: 0, top: 0, width: 1280, height: 720 } },
-    getCurrent: () => currentSession,
-    getDisplay: () => ({ id: 'display-1' }),
-    getHostName: () => 'TestHost',
-  });
-
-  return {
-    transfer,
-    els,
-    fetchCalls,
-    xhrCalls,
-    writeCalls,
-    setLocalText(t) { localText = t; localItems = null; },
-    setLocalItems(items) { localItems = items; },
-    setWriteHandler(fn) { writeHandler = fn; },
-    setFetchHandler(fn) { fetchHandler = fn; },
-    setXhrHandler(fn) { xhrHandler = fn; },
-    setSession(s) { currentSession = s; },
-    setFocused(v) { focused = v; },
-    emitWindow(type, ev = {}) { emit(windowListeners, type, ev); },
-    emitStage(type, ev = {}) { emit(stageListeners, type, ev); },
-    blur() {
-      focused = false;
-      emit(windowListeners, 'blur');
-    },
-    hide() {
-      docHidden = true;
-      emit(docListeners, 'visibilitychange');
-    },
-    show() {
-      docHidden = false;
-      focused = true;
-      emit(docListeners, 'visibilitychange');
-    },
-  };
-}
+import {
+  createClipboardHarness,
+  createFakeClock,
+  deferred,
+  flushMicrotasks,
+} from './clipboard-harness.mjs';
 
 test('cross-device text, rich HTML, and image/file clipboard sync paths', async () => {
   const clock = createFakeClock();
@@ -544,370 +266,184 @@ test('session-switch isolation prevents stale GET, POST, or Copy toast from clob
   }
 });
 
-test('large file drop autoPaste stays active with no time cap when idle, yields on stage input or session switch', async () => {
+test('non-secure HTTP host->viewer copy uses synchronous execCommand and falls back to selectable surface', async () => {
   const clock = createFakeClock();
   try {
-    const h = createClipboardHarness({ session: { id: 'sess-A' } });
-    h.setFetchHandler(async (url, init) => {
-      if (url.startsWith('/api/drop-target?')) {
-        return {
-          ok: true,
-          status: 200,
-          async json() {
-            return { kind: 'app', label: 'Files', pasteShortcut: 'Ctrl+V' };
-          },
-          async text() {
-            return JSON.stringify({ kind: 'app', label: 'Files', pasteShortcut: 'Ctrl+V' });
-          },
-        };
-      }
-      if (url === '/api/clipboard' && init?.method === 'POST') {
-        return {
-          ok: true,
-          status: 200,
-          async text() { return JSON.stringify({ pasted: true }); },
-        };
-      }
-      return { ok: true, status: 200, async text() { return '{}'; } };
+    const h = createClipboardHarness({ clipboard: null, execCommand: () => true });
+
+    // 1. Synchronous 1-click Copy via execCommand('copy')
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'http-secret' });
+    await clock.advance(30);
+    const toast = h.els.get('transferToast');
+    const actionBtn = h.els.get('transferToastAction');
+    assert.equal(toast.hidden, false);
+    assert.equal(actionBtn.hidden, false);
+
+    // Click Copy: must execute synchronously without awaiting
+    globalThis.document.activeElement = actionBtn;
+    const focusBefore = h.stage.focusCount;
+    actionBtn.onclick();
+    assert.deepEqual(h.execCalls, [{ cmd: 'copy', text: 'http-secret' }]);
+    assert.equal(h.stage.focusCount, focusBefore + 1);
+    await clock.advance(250);
+    assert.equal(toast.hidden, true);
+
+    // Stale Copy click after session switch is a no-op
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'sess-A-only' });
+    await clock.advance(30);
+    const staleClick = actionBtn.onclick;
+    h.setSession({ id: 'sess-B' });
+    h.execCalls.length = 0;
+    staleClick();
+    assert.equal(h.execCalls.length, 0);
+
+    // 2. When execCommand('copy') returns false, open selectable readonly textarea surface
+    h.setExecCommand(() => false);
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: '<img src=x onerror=alert(1)>' });
+    await clock.advance(30);
+    actionBtn.onclick();
+    assert.equal(h.transfer.hasActionToast(), true);
+    const field = toast.children.find((c) => c.tagName === 'TEXTAREA');
+    assert.ok(field);
+    assert.equal(field.value, '<img src=x onerror=alert(1)>');
+    assert.equal(field.readOnly, true);
+    assert.equal(field.selected, true);
+
+    // Native copy event writes selected text to clipboardData before scrubbing textarea and restoring stage focus
+    const focusBeforeCopy = h.stage.focusCount;
+    const copiedPayload = [];
+    let copyPrevented = false;
+    field.dispatchEvent('copy', {
+      clipboardData: { setData: (type, data) => copiedPayload.push([type, data]) },
+      preventDefault() { copyPrevented = true; },
     });
+    assert.deepEqual(copiedPayload, [['text/plain', '<img src=x onerror=alert(1)>']]);
+    assert.equal(copyPrevented, true);
+    assert.equal(field.value, '');
+    assert.equal(h.stage.focusCount, focusBeforeCopy + 1);
+    await clock.advance(250);
+    assert.equal(toast.hidden, true);
 
-    const runDrop = async ({
-      uploadDelayMs,
-      stageEventAfterMs = null,
-      stageEventType = 'pointerdown',
-      switchSession = null,
-    }) => {
-      let finishUpload = null;
-      h.setXhrHandler((_rec, complete) => {
-        finishUpload = complete;
-      });
-      h.fetchCalls.length = 0;
-      const file = { name: 'clip.mp4', size: 64 * 1024 * 1024, lastModified: 1 };
-      h.emitWindow('drop', {
-        preventDefault() {},
-        clientX: 640,
-        clientY: 360,
-        target: null,
-        dataTransfer: { types: ['Files'], items: [], files: [file] },
-      });
-      await flushMicrotasks();
-      assert.equal(typeof finishUpload, 'function');
+    // Escape closes surface and scrubs textarea
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'escape-me' });
+    await clock.advance(30);
+    actionBtn.onclick();
+    const escField = toast.children.find((c) => c.tagName === 'TEXTAREA');
+    assert.ok(escField);
+    escField.dispatchEvent('keydown', { key: 'Escape' });
+    assert.equal(escField.value, '');
+    await clock.advance(250);
+    assert.equal(toast.hidden, true);
 
-      if (stageEventAfterMs !== null) {
-        await clock.advance(stageEventAfterMs);
-        h.emitStage(stageEventType);
-        await clock.advance(uploadDelayMs - stageEventAfterMs);
-      } else {
-        await clock.advance(uploadDelayMs);
-      }
-      if (switchSession) {
-        h.setSession(switchSession);
-      }
-      finishUpload();
-      await flushMicrotasks();
-
-      const clipPost = h.fetchCalls.find((c) => c.url === '/api/clipboard' && c.method === 'POST');
-      assert.ok(clipPost);
-      return clipPost.body;
-    };
-
-    // 1. 10-minute multi-GB upload with no user interaction on stage -> keeps paste=true + drop coords
-    const idleBody = await runDrop({ uploadDelayMs: 600000 });
-    assert.equal(idleBody.paste, true);
-    assert.equal(idleBody.x, 0.5);
-    assert.equal(idleBody.y, 0.5);
-    assert.equal(idleBody.display, 'display-1');
-
-    // 2. Upload where user clicks stage mid-upload -> skips paste (clipboard fallback)
-    const clickedBody = await runDrop({ uploadDelayMs: 6000, stageEventAfterMs: 3000, stageEventType: 'pointerdown' });
-    assert.equal(clickedBody.paste, undefined);
-    assert.equal(clickedBody.x, undefined);
-
-    // 3. Upload where user presses a key on stage mid-upload -> skips paste
-    const keyedBody = await runDrop({ uploadDelayMs: 6000, stageEventAfterMs: 3000, stageEventType: 'keydown' });
-    assert.equal(keyedBody.paste, undefined);
-
-    // 3b. Upload where user scrolls stage mid-upload -> skips paste
-    const scrolledBody = await runDrop({ uploadDelayMs: 6000, stageEventAfterMs: 3000, stageEventType: 'wheel' });
-    assert.equal(scrolledBody.paste, undefined);
-
-    // 4. Upload where session switches mid-upload -> skips paste
-    const switchedBody = await runDrop({ uploadDelayMs: 5000, switchSession: { id: 'sess-B' } });
-    assert.equal(switchedBody.paste, undefined);
-
-    // 5. Drop started while session id is null, then switches to sess-B -> skips paste
-    h.setSession({ id: null });
-    const nullStartBody = await runDrop({ uploadDelayMs: 1000, switchSession: { id: 'sess-B' } });
-    assert.equal(nullStartBody.paste, undefined);
+    // Explicit session reset scrubs open surface immediately without any subsequent clipboard message
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'session-secret' });
+    await clock.advance(30);
+    actionBtn.onclick();
+    const sessField = toast.children.find((c) => c.tagName === 'TEXTAREA');
+    assert.ok(sessField);
+    h.setSession({ id: 'sess-C' });
+    h.transfer.resetSession();
+    assert.equal(sessField.value, '');
+    assert.equal(toast.children.includes(sessField), false);
   } finally {
     clock.restore();
   }
 });
 
-test('tracked file-manager window drop preserves autoPaste across mid-upload click/wheel, yields on session switch', async () => {
+test('secure context writeText rejection inside Copy click escalates to selectable surface instead of looping', async () => {
   const clock = createFakeClock();
   try {
-    const h = createClipboardHarness({ session: { id: 'sess-A' } });
-    let dropTargetResponse = {
-      kind: 'app',
-      label: 'Folio',
-      pasteShortcut: 'Ctrl+V',
-      trackWindow: true,
-      windowId: '0x55a1b2c3d4e0',
-      relX: 320,
-      relY: 180,
-      winW: 900,
-      winH: 600,
-    };
+    const h = createClipboardHarness();
+    h.setWriteHandler(async () => { throw new Error('NotAllowedError'); });
 
-    h.setFetchHandler(async (url, init) => {
-      if (url.startsWith('/api/drop-target?')) {
-        return {
-          ok: true,
-          status: 200,
-          async json() { return dropTargetResponse; },
-          async text() { return JSON.stringify(dropTargetResponse); },
-        };
-      }
-      if (url === '/api/clipboard' && init?.method === 'POST') {
-        return {
-          ok: true,
-          status: 200,
-          async text() { return JSON.stringify({ pasted: true, dropped: true }); },
-        };
-      }
-      return { ok: true, status: 200, async text() { return '{}'; } };
-    });
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'blocked-write' });
+    await clock.advance(30);
+    const toast = h.els.get('transferToast');
+    const actionBtn = h.els.get('transferToastAction');
+    assert.equal(actionBtn.hidden, false);
 
-    const runDrop = async ({
-      uploadDelayMs = 4000,
-      stageEventAfterMs = null,
-      stageEventType = 'pointerdown',
-      switchSession = null,
-    } = {}) => {
-      let finishUpload = null;
-      h.setXhrHandler((_rec, complete) => {
-        finishUpload = complete;
-      });
-      h.fetchCalls.length = 0;
-      const file = { name: 'movie.mkv', size: 64 * 1024 * 1024, lastModified: 1 };
-      h.emitWindow('drop', {
-        preventDefault() {},
-        clientX: 640,
-        clientY: 360,
-        target: null,
-        dataTransfer: { types: ['Files'], items: [], files: [file] },
-      });
-      await flushMicrotasks();
-      assert.equal(typeof finishUpload, 'function');
+    actionBtn.onclick();
+    await flushMicrotasks();
+    assert.equal(actionBtn.hidden, true);
+    assert.equal(h.transfer.hasActionToast(), true);
+    const field = toast.children.find((c) => c.tagName === 'TEXTAREA');
+    assert.ok(field);
+    assert.equal(field.value, 'blocked-write');
 
-      if (stageEventAfterMs !== null) {
-        await clock.advance(stageEventAfterMs);
-        h.emitStage(stageEventType);
-        await clock.advance(uploadDelayMs - stageEventAfterMs);
-      } else {
-        await clock.advance(uploadDelayMs);
-      }
-      if (switchSession) {
-        h.setSession(switchSession);
-      }
-      finishUpload();
-      await flushMicrotasks();
-
-      const clipPost = h.fetchCalls.find((c) => c.url === '/api/clipboard' && c.method === 'POST');
-      assert.ok(clipPost);
-      return clipPost.body;
-    };
-
-    // 1. Tracked window drop with mid-upload click -> still sends paste=true + windowTrack + interacted=true
-    const clickedBody = await runDrop({ stageEventAfterMs: 1500, stageEventType: 'pointerdown' });
-    assert.equal(clickedBody.paste, true);
-    assert.equal(clickedBody.x, 0.5);
-    assert.equal(clickedBody.y, 0.5);
-    assert.equal(clickedBody.display, 'display-1');
-    assert.equal(clickedBody.windowId, '0x55a1b2c3d4e0');
-    assert.equal(clickedBody.relX, 320);
-    assert.equal(clickedBody.relY, 180);
-    assert.equal(clickedBody.winW, 900);
-    assert.equal(clickedBody.winH, 600);
-    assert.equal(clickedBody.interacted, true);
-
-    // 2. Tracked window drop with mid-upload wheel -> still sends paste=true + windowTrack + interacted=true
-    const wheeledBody = await runDrop({ stageEventAfterMs: 1500, stageEventType: 'wheel' });
-    assert.equal(wheeledBody.paste, true);
-    assert.equal(wheeledBody.windowId, '0x55a1b2c3d4e0');
-    assert.equal(wheeledBody.interacted, true);
-
-    // 3. Tracked window drop with no interaction -> sends interacted=false
-    const idleBody = await runDrop();
-    assert.equal(idleBody.paste, true);
-    assert.equal(idleBody.windowId, '0x55a1b2c3d4e0');
-    assert.equal(idleBody.interacted, false);
-
-    // 4. Non-tracked app drop with mid-upload click/wheel -> still omits paste
-    dropTargetResponse = { kind: 'app', label: 'Browser', pasteShortcut: 'Ctrl+V' };
-    const nonTrackedClick = await runDrop({ stageEventAfterMs: 1500, stageEventType: 'pointerdown' });
-    assert.equal(nonTrackedClick.paste, undefined);
-    assert.equal(nonTrackedClick.windowId, undefined);
-    const nonTrackedWheel = await runDrop({ stageEventAfterMs: 1500, stageEventType: 'wheel' });
-    assert.equal(nonTrackedWheel.paste, undefined);
-
-    // 5. Session switch mid-upload still omits paste even for tracked window
-    dropTargetResponse = {
-      kind: 'app',
-      label: 'Folio',
-      pasteShortcut: 'Ctrl+V',
-      trackWindow: true,
-      windowId: '0x55a1b2c3d4e0',
-      relX: 320,
-      relY: 180,
-      winW: 900,
-      winH: 600,
-    };
-    const switchedBody = await runDrop({ switchSession: { id: 'sess-B' } });
-    assert.equal(switchedBody.paste, undefined);
-    assert.equal(switchedBody.windowId, undefined);
+    // A newer clipboard-text message immediately scrubs the stale copy surface and restores stage focus
+    h.setWriteHandler(async () => {});
+    const focusBeforeNew = h.stage.focusCount;
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-text', text: 'fresh-auto-write' });
+    assert.equal(field.value, '');
+    assert.equal(toast.children.includes(field), false);
+    assert.equal(h.stage.focusCount, focusBeforeNew + 1);
+    await clock.advance(30);
+    assert.equal(h.writeCalls.at(-1), 'fresh-auto-write');
   } finally {
     clock.restore();
   }
 });
 
-test('tracked window drop re-probes exact dropNorm when drop moves within 16px of dragover probe', async () => {
+test('non-secure HTTP viewer->host paste shows rate-limited Paste toast and uploads native paste payload', async () => {
   const clock = createFakeClock();
   try {
-    const h = createClipboardHarness({ session: { id: 'sess-A' } });
-    const probeUrls = [];
-    h.setFetchHandler(async (url, init) => {
-      if (url.startsWith('/api/drop-target?')) {
-        probeUrls.push(url);
-        const qs = new URLSearchParams(url.split('?')[1]);
-        const x = Number(qs.get('x'));
-        const y = Number(qs.get('y'));
-        const resp = {
-          kind: 'app',
-          label: 'Folio',
-          pasteShortcut: 'Ctrl+V',
-          trackWindow: true,
-          windowId: '0xfolio-exact',
-          relX: Math.round(x * 1280) - 100,
-          relY: Math.round(y * 720) - 100,
-          winW: 900,
-          winH: 600,
-        };
-        return {
-          ok: true,
-          status: 200,
-          async json() { return resp; },
-          async text() { return JSON.stringify(resp); },
-        };
-      }
-      if (url === '/api/clipboard' && init?.method === 'POST') {
-        return {
-          ok: true,
-          status: 200,
-          async text() { return JSON.stringify({ pasted: true, dropped: true }); },
-        };
-      }
-      return { ok: true, status: 200, async text() { return '{}'; } };
-    });
+    const h = createClipboardHarness({ clipboard: null });
+    const toast = h.els.get('transferToast');
+    const actionBtn = h.els.get('transferToastAction');
 
-    // Hover triggers dragenter probe at (640, 360) -> relX=540, relY=260
-    h.emitWindow('dragenter', {
-      preventDefault() {},
-      clientX: 640,
-      clientY: 360,
-      target: null,
-      dataTransfer: { types: ['Files'] },
+    // First Ctrl+V with unreadable local clipboard returns true with zero POSTs and shows Paste toast
+    assert.equal(await h.transfer.syncClipboardBeforePaste(undefined), true);
+    assert.equal(h.fetchCalls.length, 0);
+    assert.equal(toast.hidden, false);
+    assert.equal(actionBtn.hidden, false);
+
+    // Rate-limited within same focus cycle
+    h.transfer.hideToast();
+    await clock.advance(250);
+    assert.equal(await h.transfer.syncClipboardBeforePaste(undefined), true);
+    assert.equal(toast.hidden, true);
+
+    // Blur resets rate limit; next sync shows Paste toast again
+    h.blur();
+    h.show();
+    assert.equal(await h.transfer.syncClipboardBeforePaste(undefined), true);
+    assert.equal(toast.hidden, false);
+
+    // Click Paste -> opens contenteditable paste box -> native paste posts to /api/clipboard
+    actionBtn.onclick();
+    assert.equal(h.transfer.hasActionToast(), true);
+    const pasteBox = toast.children.find((c) => c.contentEditable === 'true');
+    assert.ok(pasteBox);
+    pasteBox.dispatchEvent('paste', {
+      clipboardData: {
+        files: [],
+        items: [],
+        getData: (type) => (type === 'text/plain' ? 'pasted from safari' : ''),
+      },
     });
     await flushMicrotasks();
-    assert.equal(probeUrls.length, 1);
+    assert.equal(h.fetchCalls.length, 1);
+    assert.equal(h.fetchCalls[0].method, 'POST');
+    assert.deepEqual(h.fetchCalls[0].body, { text: 'pasted from safari' });
 
-    // Drop occurs 10 CSS px away at (650, 360) — within 16px stale radius, but trackWindow must re-probe!
-    const file = { name: 'exact.bin', size: 1024, lastModified: 1 };
-    h.emitWindow('drop', {
-      preventDefault() {},
-      clientX: 650,
-      clientY: 360,
-      target: null,
-      dataTransfer: { types: ['Files'], items: [], files: [file] },
+    // Image paste through manual surface uploads via XHR and commits to /api/clipboard
+    h.blur();
+    h.show();
+    assert.equal(await h.transfer.syncClipboardBeforePaste(undefined), true);
+    actionBtn.onclick();
+    const imgBox = toast.children.find((c) => c.contentEditable === 'true');
+    const pngFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'shot.png', { type: 'image/png' });
+    imgBox.dispatchEvent('paste', {
+      clipboardData: {
+        files: [pngFile],
+        items: [],
+        getData: () => '',
+      },
     });
-    await flushMicrotasks(16);
-
-    assert.equal(probeUrls.length, 2);
-    const clipPost = h.fetchCalls.find((c) => c.url === '/api/clipboard' && c.method === 'POST');
-    assert.ok(clipPost);
-    assert.equal(clipPost.body.paste, true);
-    assert.equal(clipPost.body.windowId, '0xfolio-exact');
-    assert.equal(clipPost.body.relX, 550);
-    assert.equal(clipPost.body.relY, 260);
-  } finally {
-    clock.restore();
-  }
-});
-
-test('tracked window drop always re-probes even at same pointer position if window moved', async () => {
-  const clock = createFakeClock();
-  try {
-    const h = createClipboardHarness({ session: { id: 'sess-A' } });
-    let probeCount = 0;
-    h.setFetchHandler(async (url, init) => {
-      if (url.startsWith('/api/drop-target?')) {
-        probeCount++;
-        const winOriginX = probeCount === 1 ? 100 : 220;
-        const resp = {
-          kind: 'app',
-          label: 'Folio',
-          pasteShortcut: 'Ctrl+V',
-          trackWindow: true,
-          windowId: '0xfolio-moved',
-          relX: 640 - winOriginX,
-          relY: 260,
-          winW: 900,
-          winH: 600,
-        };
-        return {
-          ok: true,
-          status: 200,
-          async json() { return resp; },
-          async text() { return JSON.stringify(resp); },
-        };
-      }
-      if (url === '/api/clipboard' && init?.method === 'POST') {
-        return {
-          ok: true,
-          status: 200,
-          async text() { return JSON.stringify({ pasted: true, dropped: true }); },
-        };
-      }
-      return { ok: true, status: 200, async text() { return '{}'; } };
-    });
-
-    h.emitWindow('dragenter', {
-      preventDefault() {},
-      clientX: 640,
-      clientY: 360,
-      target: null,
-      dataTransfer: { types: ['Files'] },
-    });
-    await flushMicrotasks();
-    assert.equal(probeCount, 1);
-
-    const file = { name: 'same-pos.bin', size: 1024, lastModified: 1 };
-    h.emitWindow('drop', {
-      preventDefault() {},
-      clientX: 640,
-      clientY: 360,
-      target: null,
-      dataTransfer: { types: ['Files'], items: [], files: [file] },
-    });
-    await flushMicrotasks(16);
-
-    assert.equal(probeCount, 2);
-    const clipPost = h.fetchCalls.find((c) => c.url === '/api/clipboard' && c.method === 'POST');
-    assert.ok(clipPost);
-    assert.equal(clipPost.body.windowId, '0xfolio-moved');
-    assert.equal(clipPost.body.relX, 420);
-    assert.equal(clipPost.body.relY, 260);
+    await flushMicrotasks(24);
+    assert.equal(h.xhrCalls.length, 1);
+    assert.equal(h.fetchCalls.length, 2);
+    assert.equal(Array.isArray(h.fetchCalls[1].body.files), true);
   } finally {
     clock.restore();
   }

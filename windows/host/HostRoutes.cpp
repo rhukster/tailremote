@@ -230,13 +230,15 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
                .set("refreshRate", d.refreshRate).set("primary", d.primary).set("isVirtual", false)
                .set("gpu", d.gpu).set("hdr", d.hdr);
         }
+        const auto vddState = vdd::queryDriverState();
         payload.set("connections", static_cast<uint64_t>(sessions.size()))
                .set("networkError", net.error)
                .set("launchAtLogin", launchAtLogin())
                .set("remoteUnlock", serviceInstalled())
                .set("displayModes", physicalModes)
                .set("virtualDisplays", physicalModes)
-               .set("virtualDisplayDriverInstalled", vdd::isDriverInstalled());
+               .set("virtualDisplayDriverInstalled", vddState != vdd::DriverState::NotInstalled)
+               .set("virtualDisplayDriverDisabled", vddState == vdd::DriverState::Disabled);
         auto sessArr = payload.addArr("sessions");
         for (const auto& [sid, active] : sessions) {
             auto d = active.session->diagnostics();
@@ -261,6 +263,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
             if (!active.direct) {
                 for (const auto& peer : net.peers) {
                     if (std::find(peer.ips.begin(), peer.ips.end(), active.owner) != peer.ips.end()) {
+                        if (!peer.id.empty()) item.set("peerId", peer.id);
                         if (!peer.curAddr.empty()) item.set("networkPath", "direct");
                         else if (!peer.relay.empty()) item.set("networkPath", "relay:" + peer.relay);
                         break;
@@ -491,26 +494,54 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
         if(!ok) return replyError(res, "This monitor does not support that resolution at a compatible refresh rate.", 422);
         restorePending=true;
         idleSince.reset();
+        const std::string beforeId = d->id;
         auto before=list;
         list=available();
         const auto initiator=body.str("sessionID");
         const auto reqOwner=ownerOf(r);
         std::vector<std::shared_ptr<Session>> toNotify;
+        std::shared_ptr<Session> initiatorToSwitch;
+        std::string initiatorKey;
+        std::string expectedDisplayId;
+        Display switchedDisplay{};
         auto responseDoc = MutJsonDoc::object();
         {
+            d=findDisplay();
+            if(d==list.end()) return replyError(res, "Display disconnected", 404);
             for(const auto& [key,active]:sessions) {
-                if(key==initiator && active.owner==reqOwner) continue;
-                auto matches=[&](auto& d){return d.id==active.displayID;};
+                auto matches=[&](auto& disp){return disp.id==active.displayID;};
                 auto old=std::find_if(before.begin(),before.end(),matches);
+                if(key==initiator && active.owner==reqOwner &&
+                   (active.displayID==d->id || active.displayID==beforeId)) {
+                    const bool idChanged = active.displayID != d->id;
+                    if(idChanged || old==before.end() ||
+                       !EqualRect(&old->bounds,&d->bounds) || old->refreshRate!=d->refreshRate) {
+                        initiatorToSwitch=active.session;
+                        initiatorKey=key;
+                        expectedDisplayId=active.displayID;
+                        switchedDisplay=*d;
+                    }
+                    continue;
+                }
                 auto next=std::find_if(list.begin(),list.end(),matches);
                 if(old!=before.end() && next!=list.end() && !EqualRect(&old->bounds,&next->bounds))
                     toNotify.push_back(active.session);
             }
-            d=findDisplay();
-            if(d==list.end()) return replyError(res, "Display disconnected", 404);
             modes::writeRow(responseDoc.root(), *d);
         }
         lock.unlock();
+        if (initiatorToSwitch) {
+            if (!initiatorToSwitch->switchDisplay(switchedDisplay, std::nullopt, std::nullopt,
+                                                  std::nullopt, expectedDisplayId)) {
+                responseDoc.root().set("reconnectRequired", true);
+            } else {
+                std::lock_guard relock(mutex);
+                if (auto i = sessions.find(initiatorKey);
+                    i != sessions.end() && i->second.session == initiatorToSwitch) {
+                    i->second.displayID = initiatorToSwitch->currentDisplayId();
+                }
+            }
+        }
         for (const auto& s : toNotify) s->displayChanged();
         reply(res, responseDoc);
     };
@@ -610,7 +641,9 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
         if (isDirect) {
             std::string tok;
             { std::lock_guard lock(mutex); tok = directCfg.token; }
-            allowInline = res.headers.contains("Set-Cookie") || isDirectCookieValid(r, tok);
+            auto sc = res.headers.find("Set-Cookie");
+            bool bootstrapped = (sc != res.headers.end() && sc->second.find("Max-Age=0") == std::string::npos);
+            allowInline = bootstrapped || isDirectCookieValid(r, tok);
         }
         if (allowInline && r.method == "GET") {
             std::string html = readSmallFile(fs::join(web, L"index.html"));

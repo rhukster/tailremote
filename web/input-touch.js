@@ -39,7 +39,7 @@ export function installTouchInput({
   if (mouseDock) {
     window.addEventListener('resize', invalidateDockRect, { passive: true });
     window.visualViewport?.addEventListener('resize', invalidateDockRect, { passive: true });
-    new MutationObserver(invalidateDockRect).observe(mouseDock, { attributes: true, attributeFilter: ['hidden'] });
+    new MutationObserver(invalidateDockRect).observe(mouseDock, { attributes: true, attributeFilter: ['hidden', 'aria-hidden'] });
   }
   if (statsHud) {
     window.addEventListener('resize', invalidateHudRect, { passive: true });
@@ -93,7 +93,7 @@ export function installTouchInput({
     const cursorScale = 0.42 + 0.58 * Math.min(1, Math.max(0, (z - 1) / 2));
     touchCursor.style.transform =
       'translate3d(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px,0) scale(' + cursorScale.toFixed(3) + ')';
-    if (mouseDock && !mouseDock.hidden) {
+    if (mouseDock && !mouseDock.hidden && !mouseDock.classList.contains('dock-hidden')) {
       if (!dockRect) dockRect = mouseDock.getBoundingClientRect();
       const r = dockRect;
       const cx = viewport.left + x;
@@ -119,6 +119,8 @@ export function installTouchInput({
         }
       }
       mouseDock.classList.toggle('cursor-under', under);
+    } else {
+      mouseDock?.classList.remove('cursor-under');
     }
     updateHudAvoidance(viewport.left + x, viewport.top + y);
     if (state.buttons !== 0) {
@@ -209,7 +211,7 @@ export function installTouchInput({
         hardwarePointer = false;
         renderCursor();
       }
-      event.preventDefault();
+      if (event.cancelable) event.preventDefault();
       endDrag();
       const touches = event.targetTouches;
       const count = touches.length;
@@ -249,7 +251,7 @@ export function installTouchInput({
     'touchmove',
     (event) => {
       if (!gesture || !zoom.frame) return;
-      event.preventDefault();
+      if (event.cancelable) event.preventDefault();
       const g = gesture;
       const touches = event.targetTouches;
       if (touches.length !== g.count) return;
@@ -301,7 +303,7 @@ export function installTouchInput({
     'touchend',
     (event) => {
       if (!gesture) return;
-      event.preventDefault();
+      if (event.cancelable) event.preventDefault();
       clearTimeout(holdTimer);
       if (event.targetTouches.length) return;
       if (gesture.drag) endDrag();

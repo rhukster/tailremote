@@ -7,7 +7,9 @@ export function createZoom(stage, video) {
     sourceWidth = 0,
     sourceHeight = 0,
     keyboardInset = 0,
+    keyboardMargin = 0,
     autoKbShiftY = 0,
+    kbAnchorNormY = null,
     kbUserPanned = false,
     kbPanTimer = null;
 
@@ -36,13 +38,14 @@ export function createZoom(stage, video) {
   }
 
   function offsetY(start, viewLength, imageLength) {
+    const slack = keyboardInset > 0 ? keyboardInset + keyboardMargin : 0;
     if (imageLength <= viewLength) {
       const centered = (viewLength - imageLength) / 2;
-      return keyboardInset > 0
-        ? Math.max(centered - keyboardInset, Math.min(centered, start))
+      return slack > 0
+        ? Math.max(centered - slack, Math.min(centered, start))
         : centered;
     }
-    return Math.max(viewLength - imageLength - keyboardInset, Math.min(0, start));
+    return Math.max(viewLength - imageLength - slack, Math.min(0, start));
   }
 
   let onChange = null;
@@ -57,10 +60,11 @@ export function createZoom(stage, video) {
     video.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + scale + ')';
     if (scale > 1) {
       const mid = center(viewport);
+      const shift = keyboardInset > 0 && !kbUserPanned ? autoKbShiftY : 0;
       savedZoom = {
         pixelRatio: (frame.width / sourceWidth) * dpr,
         u: (mid.x - frame.left) / frame.width,
-        v: (mid.y - frame.top) / frame.height,
+        v: (mid.y - (frame.top - shift)) / frame.height,
         sourceWidth,
         sourceHeight,
       };
@@ -85,10 +89,13 @@ export function createZoom(stage, video) {
     let u = 0.5,
       v = 0.5,
       pixelRatio = 0;
+    const prevAutoShiftY = keyboardInset > 0 && !kbUserPanned ? autoKbShiftY : 0;
+    const prevFrameHeight = frame ? frame.height : 0;
+    const prevShiftNorm = prevFrameHeight > 0 ? prevAutoShiftY / prevFrameHeight : 0;
     if (frame) {
       const oldCenter = center(viewport);
       u = (oldCenter.x - frame.left) / frame.width;
-      v = (oldCenter.y - frame.top) / frame.height;
+      v = (oldCenter.y - (frame.top - prevAutoShiftY)) / frame.height;
       pixelRatio = scale > 1 ? (frame.width / sourceWidth) * dpr : 0;
     } else if (
       savedZoom &&
@@ -111,7 +118,31 @@ export function createZoom(stage, video) {
     video.style.width = baseWidth + 'px';
     video.style.height = baseHeight + 'px';
     clearKbPan();
-    place(pixelRatio ? pixelRatio / (fit * dpr) : 1, u, v, center(next));
+    autoKbShiftY = 0;
+    const nextScale = pixelRatio ? pixelRatio / (fit * dpr) : 1;
+    if (keyboardInset > 0 && !kbUserPanned && (kbAnchorNormY !== null || prevShiftNorm !== 0)) {
+      const savedInset = keyboardInset;
+      const savedMargin = keyboardMargin;
+      keyboardInset = 0;
+      keyboardMargin = 0;
+      const clampedScale = Math.max(1, Math.min(maxScale, nextScale));
+      const newHeight = baseHeight * clampedScale;
+      const mid = center(next);
+      const clampedBaseY = offsetY(mid.y - next.top - v * newHeight, next.height, newHeight);
+      keyboardInset = savedInset;
+      keyboardMargin = savedMargin;
+      let desiredShift = prevShiftNorm * newHeight;
+      if (kbAnchorNormY !== null) {
+        const baseAnchorY = next.top + clampedBaseY + kbAnchorNormY * newHeight;
+        const safeBottom = next.top + next.height - keyboardInset - keyboardMargin;
+        desiredShift = baseAnchorY > safeBottom ? safeBottom - baseAnchorY : 0;
+      }
+      const nextY = offsetY(clampedBaseY + desiredShift, next.height, newHeight);
+      autoKbShiftY = nextY - clampedBaseY;
+      place(nextScale, u, 0, { x: mid.x, y: next.top + nextY });
+    } else {
+      place(nextScale, u, v, center(next));
+    }
   }
 
   function zoomAt(requested, anchor, target = anchor) {
@@ -127,37 +158,47 @@ export function createZoom(stage, video) {
     );
   }
 
-  function setKeyboardInset(px, anchorClientY) {
+  function setKeyboardInset(px, anchorClientY, marginPx) {
     const next = Math.max(0, Number(px) || 0);
+    const defaultMargin = Number.isFinite(anchorClientY) ? 36 : 0;
+    const margin = Math.max(0, marginPx === undefined ? defaultMargin : Number(marginPx) || 0);
     const prev = keyboardInset;
-    if (next === prev && anchorClientY == null) return;
+    const prevMargin = keyboardMargin;
+    if (next === prev && (next === 0 || margin === prevMargin) && anchorClientY == null) return;
     keyboardInset = next;
+    keyboardMargin = next > 0 ? margin : 0;
     if (!frame || !viewport) return;
 
     const curY = frame.top - viewport.top;
     let targetTop = frame.top;
+    let baseY = curY - autoKbShiftY;
     if (next === 0) {
       if (prev > 0 && autoKbShiftY !== 0 && !kbUserPanned) {
         targetTop = frame.top - autoKbShiftY;
       }
       autoKbShiftY = 0;
+      kbAnchorNormY = null;
       kbUserPanned = false;
     } else {
       if (prev === 0) {
         autoKbShiftY = 0;
+        kbAnchorNormY = null;
         kbUserPanned = false;
+        baseY = curY;
       }
       if (!kbUserPanned && Number.isFinite(anchorClientY)) {
-        const safeBottom = viewport.top + viewport.height - next - 36;
-        if (anchorClientY > safeBottom) {
-          targetTop -= anchorClientY - safeBottom;
-        }
+        const baseTop = frame.top - autoKbShiftY;
+        const baseAnchorY = anchorClientY - autoKbShiftY;
+        kbAnchorNormY = frame.height > 0 ? (baseAnchorY - baseTop) / frame.height : null;
+        const safeBottom = viewport.top + viewport.height - next - margin;
+        const neededShift = baseAnchorY > safeBottom ? safeBottom - baseAnchorY : 0;
+        targetTop = baseTop + neededShift;
       }
     }
     const nextY = offsetY(targetTop - viewport.top, viewport.height, frame.height);
     if (Math.abs(nextY - curY) > 0.5) {
       if (next > 0 && !kbUserPanned) {
-        autoKbShiftY += nextY - curY;
+        autoKbShiftY = nextY - baseY;
       }
       startKbPan();
       place(scale, 0, 0, { x: frame.left, y: viewport.top + nextY });
@@ -217,36 +258,99 @@ export function createZoom(stage, video) {
 
 export function createDesktopView(stage, video, extent, getHostScale) {
   let viewMode = 'fit';
-  let viewport, imageWidth = 0, imageHeight = 0;
+  let viewport = { left: 0, top: 0, width: 0, height: 0 };
+  let imageWidth = 0, imageHeight = 0, imageLeft = 0, imageTop = 0;
+  let cachedFrame = null, cachedScrollLeft = 0, cachedScrollTop = 0;
+  let appliedW = -1, appliedH = -1, appliedL = -1, appliedT = -1;
   stage.classList.add('desktopView');
   extent.hidden = false;
 
+  function currentDpr() {
+    const raw = window.devicePixelRatio;
+    return Number.isFinite(raw) && raw > 0 ? raw : 1;
+  }
+
+  function currentHostScale() {
+    if (typeof getHostScale !== 'function') return 1;
+    const raw = Number(getHostScale());
+    return Number.isFinite(raw) && raw > 0 ? raw : 1;
+  }
+
+  function scrollbarSize(boundsSize, offsetSize, clientSize) {
+    if (Number.isFinite(offsetSize) && Number.isFinite(clientSize)) {
+      return Math.max(0, offsetSize - clientSize);
+    }
+    if (Number.isFinite(clientSize)) {
+      return Math.max(0, Math.round(boundsSize) - clientSize);
+    }
+    return 0;
+  }
+
+  function snapCenter(view, image, dpr) {
+    const gap = Math.round((view - image) * dpr);
+    return gap > 1 ? Math.floor(gap / 2) / dpr : 0;
+  }
+
+  function applyLayout(w, h, l, t) {
+    if (w === appliedW && h === appliedH && l === appliedL && t === appliedT) return;
+    appliedW = w;
+    appliedH = h;
+    appliedL = l;
+    appliedT = t;
+    extent.style.width = w + 'px';
+    extent.style.height = h + 'px';
+    video.style.width = w + 'px';
+    video.style.height = h + 'px';
+    video.style.transform = 'translate(' + l + 'px,' + t + 'px)';
+  }
+
   function measure() {
     const bounds = stage.getBoundingClientRect();
-    const width = stage.clientWidth;
-    const height = stage.clientHeight;
+    const offsetWidth = stage.offsetWidth;
+    const offsetHeight = stage.offsetHeight;
+    const clientWidth = stage.clientWidth;
+    const clientHeight = stage.clientHeight;
+    const videoWidth = video.videoWidth;
+    const videoHeight = video.videoHeight;
+    const dpr = currentDpr();
+    const width = Math.max(0, bounds.width - scrollbarSize(bounds.width, offsetWidth, clientWidth));
+    const height = Math.max(0, bounds.height - scrollbarSize(bounds.height, offsetHeight, clientHeight));
     viewport = { left: bounds.left, top: bounds.top, width, height };
-    const hostScale = typeof getHostScale === 'function' ? Number(getHostScale()) : 0;
-    const logicalScale = hostScale > 0 ? 1 / hostScale : 1 / devicePixelRatio;
-    const scale = viewMode === 'actual' ? logicalScale :
-      Math.min(width / video.videoWidth, height / video.videoHeight);
-    imageWidth = video.videoWidth * scale || 0;
-    imageHeight = video.videoHeight * scale || 0;
-    extent.style.width = imageWidth + 'px';
-    extent.style.height = imageHeight + 'px';
-    const left = Math.max(0, (width - imageWidth) / 2);
-    const top = Math.max(0, (height - imageHeight) / 2);
-    video.style.width = imageWidth + 'px';
-    video.style.height = imageHeight + 'px';
-    video.style.transform = 'translate(' + left + 'px,' + top + 'px)';
+    if (!width || !height || !videoWidth || !videoHeight) {
+      imageWidth = 0;
+      imageHeight = 0;
+      imageLeft = 0;
+      imageTop = 0;
+      cachedFrame = null;
+      applyLayout(0, 0, 0, 0);
+      return;
+    }
+    const scale = viewMode === 'actual'
+      ? Math.max(1, Math.round(dpr / currentHostScale())) / dpr
+      : Math.min(width / videoWidth, height / videoHeight);
+    imageWidth = videoWidth * scale;
+    imageHeight = videoHeight * scale;
+    imageLeft = snapCenter(width, imageWidth, dpr);
+    imageTop = snapCenter(height, imageHeight, dpr);
+    cachedScrollLeft = 0;
+    cachedScrollTop = 0;
+    cachedFrame = {
+      left: viewport.left + imageLeft,
+      top: viewport.top + imageTop,
+      width: imageWidth,
+      height: imageHeight,
+    };
+    applyLayout(imageWidth, imageHeight, imageLeft, imageTop);
   }
 
   new ResizeObserver(measure).observe(stage);
   video.addEventListener('resize', measure);
   video.addEventListener('emptied', measure);
   window.addEventListener('resize', measure);
+  let densityQuery = null;
   function watchDensity() {
-    matchMedia('(resolution: ' + devicePixelRatio + 'dppx)').addEventListener('change', () => {
+    densityQuery = matchMedia('(resolution: ' + currentDpr() + 'dppx)');
+    densityQuery.addEventListener('change', () => {
       measure();
       watchDensity();
     }, { once: true });
@@ -257,12 +361,20 @@ export function createDesktopView(stage, video, extent, getHostScale) {
     get viewport() { return viewport; },
     get frame() {
       if (!imageWidth || !imageHeight) return null;
-      return {
-        left: viewport.left + Math.max(0, (viewport.width - imageWidth) / 2) - stage.scrollLeft,
-        top: viewport.top + Math.max(0, (viewport.height - imageHeight) / 2) - stage.scrollTop,
-        width: imageWidth,
-        height: imageHeight,
-      };
+      if (viewMode !== 'actual') return cachedFrame;
+      const sl = stage.scrollLeft || 0;
+      const st = stage.scrollTop || 0;
+      if (sl !== cachedScrollLeft || st !== cachedScrollTop) {
+        cachedScrollLeft = sl;
+        cachedScrollTop = st;
+        cachedFrame = {
+          left: viewport.left + imageLeft - sl,
+          top: viewport.top + imageTop - st,
+          width: imageWidth,
+          height: imageHeight,
+        };
+      }
+      return cachedFrame;
     },
     get viewMode() { return viewMode; },
     setViewMode(next) {

@@ -20,7 +20,7 @@ TailRemote links against the following third-party open-source library:
 
 ### Opus / RFC 6716 BSD-3-Clause License Notice
 
-`windows/host/TailOpus.c` incorporates CELT reference tables and range-coding / bit-allocation algorithms derived from Opus / RFC 6716:
+`shared/TailOpus.c` incorporates CELT reference tables and range-coding / bit-allocation algorithms derived from Opus / RFC 6716:
 
 ```text
 Copyright 2001-2011 Xiph.Org, Skype Limited, Octasic,

@@ -1,4 +1,6 @@
 import { api } from './api.js';
+import { viewerMatchTarget } from './display-mode.js';
+import { installDisplaySwitcher } from './display-switcher.js';
 import { initLanguage, onLanguageChange, t } from './i18n.js';
 import { createZoom, createDesktopView } from './zoom.js';
 import { installInput } from './input.js';
@@ -13,6 +15,7 @@ import {
   initOverlay,
   receiveHostUpdate,
   refreshHud,
+  resetWeakNetworkDetector,
   showAuth,
   showConnection,
 } from './overlay.js';
@@ -26,7 +29,9 @@ import {
   lastConnState,
   lastIceState,
   lastRtcStats,
+  readInboundVideoDiag,
   recordRtcStats,
+  resetHevcAutoFallback,
   resetStartupRecovery,
   retireOnPageHide,
   setSuppressAutoReconnect,
@@ -87,7 +92,7 @@ function startViewer() {
   const stage = $('stage');
   const toolbar = $('toolbar');
   const panel = $('panel');
-  let host, display, prefs, input, panels, transfer;
+  let host, display, prefs, input, panels, transfer, displaySwitcher;
   let hideTimer;
   let viewerHz = 60;
   let selectionGeneration = 0;
@@ -100,6 +105,7 @@ function startViewer() {
   const setDisplay = (next) => {
     display = next;
     syncCursorBaked();
+    displaySwitcher?.refresh();
   };
   const getPrefs = () => prefs;
   const getCurrent = () => current;
@@ -157,10 +163,27 @@ function startViewer() {
 
   function refreshBadges() {
     if (!display || !prefs) return;
-    const mismatch = !phoneViewer && (display.width !== screen.width || display.height !== screen.height);
+    const isWin = host?.platform === 'windows';
+    const target = viewerMatchTarget(host?.platform);
+    const curW = isWin ? (display.pixelWidth || display.width) : display.width;
+    const curH = isWin ? (display.pixelHeight || display.height) : display.height;
+    const mismatch = !phoneViewer && (curW !== target.width || curH !== target.height);
     $('displayMismatchDot').hidden = !mismatch;
-    setLabel('qualityButton', prefs.dataSaver ? t('panel.dataSaver') : prefs.fps + ' fps');
+    setLabel('qualityButton', prefs.dataSaver ? t('panel.dataSaver') : t('panel.auto'));
     $('qualityButton').title = t('toolbar.streamTitle');
+  }
+
+  function restoreStageFocus(expectedEl) {
+    if (panel.open || !$('connection').hidden) return;
+    const active = document.activeElement;
+    if (
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      (expectedEl && (active === expectedEl || expectedEl.contains?.(active)))
+    ) {
+      stage.focus({ preventScroll: true });
+    }
   }
 
   function refreshSound() {
@@ -179,7 +202,10 @@ function startViewer() {
     save();
     video.muted = !enable;
     refreshSound();
-    if (!enable) return;
+    if (!enable) {
+      restoreStageFocus($('sound'));
+      return;
+    }
     const sound = $('sound');
     sound.title = t('toolbar.sound');
     const playing = video.play().then(() => null, (error) => error);
@@ -206,6 +232,7 @@ function startViewer() {
       sound.title = error.message;
     } finally {
       if (current === session) sound.disabled = false;
+      restoreStageFocus(sound);
     }
   };
 
@@ -230,10 +257,16 @@ function startViewer() {
   document.addEventListener('fullscreenchange', () => {
     const active = Boolean(document.fullscreenElement);
     syncFullscreenButton();
+    refreshBadges();
     if (active) navigator.keyboard?.lock?.(['Escape']).catch(() => {});
     else navigator.keyboard?.unlock?.();
   });
-  window.addEventListener('resize', syncFullscreenButton);
+  const onViewportChange = () => {
+    syncFullscreenButton();
+    refreshBadges();
+  };
+  window.addEventListener('resize', onViewportChange);
+  screen?.orientation?.addEventListener?.('change', onViewportChange);
   syncFullscreenButton();
   $('full').onclick = async () => {
     if (document.fullscreenElement) await document.exitFullscreen();
@@ -260,6 +293,7 @@ function startViewer() {
     toolbarPinned = !toolbarPinned;
     localStorage.setItem('tailremote.pinBar', toolbarPinned ? '1' : '0');
     refreshPin();
+    restoreStageFocus($('pinBarButton'));
   };
   function reveal(delay = 2400) {
     toolbar.classList.remove('collapsed');
@@ -290,6 +324,7 @@ function startViewer() {
     stopSession();
     display = null;
     syncCursorBaked();
+    displaySwitcher?.refresh();
     prefs = null;
     setSuppressAutoReconnect(true);
     try {
@@ -343,18 +378,13 @@ function startViewer() {
     if (!isSelectionCurrent(generation)) return;
     if (next.isVirtual && matchViewer && !phoneViewer) {
       const isWin = host.platform === 'windows';
-      const dpr = Math.max(1, window.devicePixelRatio || 1);
-      const targetW = isWin ? Math.round(screen.width * dpr) : screen.width;
-      const targetH = isWin ? Math.round(screen.height * dpr) : screen.height;
+      const target = viewerMatchTarget(host.platform);
       const curW = isWin ? (next.pixelWidth || next.width) : next.width;
       const curH = isWin ? (next.pixelHeight || next.height) : next.height;
-      const wantHiDPI = !isWin && dpr >= 1.5;
       const curHiDPI = !isWin && (next.pixelWidth || next.width) > next.width;
-      if (curW !== targetW || curH !== targetH || curHiDPI !== wantHiDPI) {
+      if (curW !== target.width || curH !== target.height || curHiDPI !== target.hiDPI) {
         try {
-          next = await api('/api/displays/' + encodeURIComponent(next.id) + '/mode', 'POST', isWin
-            ? { width: targetW, height: targetH, hiDPI: false }
-            : { width: targetW, height: targetH, hiDPI: wantHiDPI });
+          next = await api('/api/displays/' + encodeURIComponent(next.id) + '/mode', 'POST', target);
         } catch {
           // Keep current virtual mode if the host cannot apply this geometry.
         }
@@ -391,9 +421,11 @@ function startViewer() {
     if (!touchViewer) zoom.setViewMode(prefs.view);
     setLabel('displayButton', display.name);
     $('displayButton').title = t('toolbar.displayTitle');
+    displaySwitcher?.refresh();
     refreshBadges();
     refreshTouchMode();
     refreshSound();
+    resetWeakNetworkDetector();
     refreshHud();
     if (
       prevSession?.id &&
@@ -466,6 +498,7 @@ function startViewer() {
             stopSession();
             display = null;
             syncCursorBaked();
+            displaySwitcher?.refresh();
             prefs = null;
             setSuppressAutoReconnect(true);
             showConnection(t('conn.noDisplay'), true);
@@ -490,6 +523,7 @@ function startViewer() {
     getRtcStats: () => lastRtcStats,
     refreshRtcStats: () => snapshotRtcStats(),
     recordRtcStats,
+    readInboundVideoDiag,
     clearConnectOverlay: () => clearConnectOverlay(),
     reveal,
     load,
@@ -515,16 +549,27 @@ function startViewer() {
     getTransfer: () => transfer,
   });
 
-  $('revealBar').onclick = () => reveal();
+  $('revealBar').onclick = (e) => {
+    reveal();
+    if (e?.detail > 0) restoreStageFocus($('revealBar'));
+  };
   $('switchDirection').onclick = () => connect(true);
   $('keepDirection').onclick = () => showConnection(t('conn.kept'), true);
   $('reconnect').onclick = load;
+  $('dataSaverButton').onclick = () => {
+    if (hostUpdating || !display || !prefs) return;
+    resetStartupRecovery();
+    prefs.dataSaver = true;
+    prefs.fps = streamMode(prefs).fps;
+    save();
+    refreshBadges();
+    connect();
+  };
   $('fallbackH264Button').onclick = () => {
     if (hostUpdating || !display || !prefs) return;
     resetStartupRecovery();
+    resetHevcAutoFallback();
     prefs.codec = 'H264';
-    prefs.dataSaver = true;
-    prefs.fps = streamMode(prefs).fps;
     save();
     refreshBadges();
     connect();
@@ -534,11 +579,7 @@ function startViewer() {
     button.disabled = true;
     const generation = beginSelection();
     try {
-      const created = await api('/api/displays', 'POST', {
-        width: screen.width,
-        height: screen.height,
-        hiDPI: window.devicePixelRatio >= 1.5,
-      });
+      const created = await api('/api/displays', 'POST', viewerMatchTarget(host?.platform));
       await selectDisplay(created, true, generation);
     } catch (error) {
       if (!isSelectionCurrent(generation)) return;
@@ -604,7 +645,7 @@ function startViewer() {
   }, true);
 
   const zoom = touchViewer ? createZoom(stage, video) : createDesktopView(stage, video, $('desktopExtent'), () => (
-    display && display.width > 0 ? display.pixelWidth / display.width : devicePixelRatio
+    display && display.width > 0 ? display.pixelWidth / display.width : 1
   ));
   transfer = installTransfer({
     stage,
@@ -612,6 +653,7 @@ function startViewer() {
     getCurrent,
     getDisplay,
     getHostName: () => host?.name || 'host',
+    restoreStageFocus,
   });
   input = installInput({
     zoom,
@@ -620,6 +662,7 @@ function startViewer() {
     touchCursor: $('touchCursor'),
     softKeyboard: $('softKeyboard'),
     mode: () => prefs?.touch || 'trackpad',
+    getHost,
     send: (data) => current?.sendInput(data) ?? false,
     cancelPending: () => current?.sendInput.cancelPending?.(),
     onBeforePaste: transfer.syncClipboardBeforePaste,
@@ -628,13 +671,15 @@ function startViewer() {
   panels = installPanels({
     panel,
     toolbar,
-    stage,
     zoom,
     touchViewer,
     phoneViewer,
     input,
     getHost,
-    setHost: (next) => { host = next; },
+    setHost: (next) => {
+      host = next;
+      displaySwitcher?.refresh();
+    },
     getDisplay,
     setDisplay,
     getPrefs,
@@ -653,7 +698,23 @@ function startViewer() {
     scheduleHide,
     clearHideTimer: () => clearTimeout(hideTimer),
     onHostUpdate: receiveHostUpdate,
+    onCodecChange: resetHevcAutoFallback,
     showToast: (msg, ms) => transfer.showToast(msg, ms),
+    restoreStageFocus,
+  });
+  displaySwitcher = installDisplaySwitcher({
+    toolbar,
+    container: $('displaySwitcher'),
+    items: $('displaySwitcherItems'),
+    moreButton: $('displayMoreButton'),
+    getHost,
+    getDisplay,
+    phoneViewer,
+    onSelectDisplay: (nextDisplay) => selectDisplay(nextDisplay, true),
+    onOpenPanel: (trigger) => panels.openDisplayPanel(trigger),
+    onClosePanel: () => panels.closePanel(),
+    restoreStageFocus,
+    getMoreLabel: () => t('toolbar.displayTitle'),
   });
   const { refreshTouchMode } = installMobileUI({
     touchViewer,
@@ -663,6 +724,7 @@ function startViewer() {
     getPrefs,
     save,
     closePanel: panels.closePanel,
+    restoreStageFocus,
   });
 
   window.addEventListener('popstate', load);
@@ -678,6 +740,7 @@ function startViewer() {
       setLabel('displayButton', display.name);
       $('displayButton').title = t('toolbar.displayTitle');
     }
+    displaySwitcher?.refresh();
     refreshBadges();
     if (prefs) refreshSound();
     refreshPin();

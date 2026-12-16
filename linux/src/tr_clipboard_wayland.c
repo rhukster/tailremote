@@ -1,6 +1,6 @@
 #include "tr_input.h"
+#include "tr_proc.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -41,33 +40,6 @@ static void set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD, 0);
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-    }
-}
-
-static void close_fds_from(int min_fd) {
-#if defined(__linux__) && defined(SYS_close_range)
-    if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0) {
-        return;
-    }
-#endif
-    DIR *dir = opendir("/proc/self/fd");
-    if (dir) {
-        int dfd = dirfd(dir);
-        struct dirent *de;
-        while ((de = readdir(dir)) != NULL) {
-            char *end = NULL;
-            long fd = strtol(de->d_name, &end, 10);
-            if (end && *end == '\0' && fd >= min_fd && fd != dfd) {
-                close((int)fd);
-            }
-        }
-        closedir(dir);
-        return;
-    }
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0) max_fd = 1024;
-    for (int fd = min_fd; fd < (int)max_fd; ++fd) {
-        close(fd);
     }
 }
 
@@ -106,140 +78,19 @@ static void reap_child_with_timeout(pid_t pid, int timeout_ms, int *exit_code_ou
     }
 }
 
-/*
- * Run a child command via fork/execvp, capture stdout up to max_bytes within timeout_ms.
- * Returns 0 if child exited with code 0, -1 otherwise.
- */
-static int run_capture_stdout(char *const argv[], int timeout_ms, size_t max_bytes,
+static int run_capture_stdout(const char *const argv[], int timeout_ms, size_t max_bytes,
                               uint8_t **buf_out, size_t *len_out) {
-    *buf_out = NULL;
-    *len_out = 0;
-
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
-        return -1;
-    }
-    set_cloexec(pipefd[0]);
-    set_cloexec(pipefd[1]);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -1;
-    }
-
-    if (pid == 0) {
-        /* Child */
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            (void)dup2(devnull, STDIN_FILENO);
-            (void)dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) {
-                close(devnull);
-            }
-        }
-        (void)dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        close_fds_from(3);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-
-    /* Parent */
-    close(pipefd[1]);
-    set_nonblock(pipefd[0]);
-
-    size_t cap = 4096;
+    char *buf = NULL;
     size_t len = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) {
-        close(pipefd[0]);
-        (void)kill(pid, SIGKILL);
-        reap_child_with_timeout(pid, 200, NULL);
-        return -1;
-    }
-
-    const int64_t deadline = monotonic_ms() + timeout_ms;
-    bool timed_out = false;
-    bool io_error = false;
-
-    for (;;) {
-        int64_t rem = deadline - monotonic_ms();
-        if (rem <= 0) {
-            timed_out = true;
-            break;
-        }
-
-        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, (int)rem);
-        if (pr < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            io_error = true;
-            break;
-        }
-        if (pr == 0) {
-            timed_out = true;
-            break;
-        }
-
-        if (pfd.revents & (POLLIN | POLLHUP)) {
-            uint8_t chunk[8192];
-            ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
-            if (n > 0) {
-                if (len + (size_t)n > max_bytes) {
-                    io_error = true;
-                    break;
-                }
-                if (len + (size_t)n + 1 > cap) {
-                    size_t new_cap = cap * 2;
-                    while (new_cap < len + (size_t)n + 1) {
-                        new_cap *= 2;
-                    }
-                    uint8_t *nb = (uint8_t *)realloc(buf, new_cap);
-                    if (!nb) {
-                        io_error = true;
-                        break;
-                    }
-                    buf = nb;
-                    cap = new_cap;
-                }
-                memcpy(buf + len, chunk, (size_t)n);
-                len += (size_t)n;
-            } else if (n == 0) {
-                break; /* EOF */
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                io_error = true;
-                break;
-            }
-        } else if (pfd.revents & (POLLERR | POLLNVAL)) {
-            io_error = true;
-            break;
-        }
-    }
-
-    close(pipefd[0]);
-
     int exit_code = -1;
-    if (timed_out || io_error) {
-        (void)kill(pid, SIGKILL);
-        reap_child_with_timeout(pid, 200, NULL);
+    if (tr_proc_capture(argv, timeout_ms, max_bytes, false, &buf, &len, &exit_code) != 0 ||
+        exit_code != 0) {
         free(buf);
+        *buf_out = NULL;
+        *len_out = 0;
         return -1;
     }
-
-    int64_t rem = deadline - monotonic_ms();
-    reap_child_with_timeout(pid, rem > 100 ? (int)rem : 100, &exit_code);
-    if (exit_code != 0) {
-        free(buf);
-        return -1;
-    }
-
-    buf[len] = '\0';
-    *buf_out = buf;
+    *buf_out = (uint8_t *)buf;
     *len_out = len;
     return 0;
 }
@@ -275,7 +126,7 @@ int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_
     *len_out = 0;
 
     /* Probe advertised MIME types first */
-    char *list_argv[] = { "wl-paste", "--list-types", NULL };
+    const char *list_argv[] = { "wl-paste", "--list-types", NULL };
     uint8_t *types_buf = NULL;
     size_t types_len = 0;
     const char *chosen_mime = NULL;
@@ -313,10 +164,10 @@ int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_
                          (strcmp(mime_copy, "UTF8_STRING") == 0);
     int rc = -1;
     if (is_text) {
-        char *argv[] = { "wl-paste", "--no-newline", "--type", mime_copy, NULL };
+        const char *argv[] = { "wl-paste", "--no-newline", "--type", mime_copy, NULL };
         rc = run_capture_stdout(argv, TR_CLIP_TIMEOUT_MS, TR_CLIP_MAX_BYTES, data_out, len_out);
         if (rc != 0) {
-            char *fallback_argv[] = { "wl-paste", "--no-newline", NULL };
+            const char *fallback_argv[] = { "wl-paste", "--no-newline", NULL };
             rc = run_capture_stdout(fallback_argv, TR_CLIP_TIMEOUT_MS, TR_CLIP_MAX_BYTES,
                                     data_out, len_out);
             if (rc == 0) {
@@ -324,7 +175,7 @@ int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_
             }
         }
     } else {
-        char *argv[] = { "wl-paste", "--type", mime_copy, NULL };
+        const char *argv[] = { "wl-paste", "--type", mime_copy, NULL };
         rc = run_capture_stdout(argv, TR_CLIP_TIMEOUT_MS, TR_CLIP_MAX_BYTES, data_out, len_out);
     }
 
@@ -380,7 +231,7 @@ int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len) {
         (void)dup2(pipefd[0], STDIN_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
-        close_fds_from(3);
+        tr_proc_close_fds_from(3);
 
         char *argv[] = { "wl-copy", "--type", mime_buf, NULL };
         execvp(argv[0], argv);

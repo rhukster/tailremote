@@ -1,7 +1,7 @@
 #pragma once
 #include "Model.h"
 #include "I18n.h"
-#include "Updater.h"
+#include "updater/Updater.h"
 #include "VirtualDisplay.h"
 #include <windowsx.h>
 #include <commctrl.h>

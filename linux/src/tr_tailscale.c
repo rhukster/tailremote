@@ -1,83 +1,19 @@
 #include "tr_tailscale.h"
 #include "tr_json.h"
+#include "tr_proc.h"
 
 #include <arpa/inet.h>
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 enum {
     TR_TS_CMD_TIMEOUT_MS = 5000,
 };
-
-static int64_t ts_monotonic_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
-}
-
-static void ts_close_fds_from(int min_fd) {
-#if defined(__linux__) && defined(SYS_close_range)
-    if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0) return;
-#endif
-    DIR *dir = opendir("/proc/self/fd");
-    if (dir) {
-        int dfd = dirfd(dir);
-        struct dirent *de;
-        while ((de = readdir(dir)) != NULL) {
-            char *end = NULL;
-            long fd = strtol(de->d_name, &end, 10);
-            if (end && *end == '\0' && fd >= min_fd && fd != dfd) {
-                close((int)fd);
-            }
-        }
-        closedir(dir);
-        return;
-    }
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0) max_fd = 1024;
-    for (int fd = min_fd; fd < (int)max_fd; ++fd) {
-        close(fd);
-    }
-}
-
-static int ts_reap_child_until(pid_t pid, int64_t deadline_ms, bool force_kill) {
-    int status = 0;
-    if (force_kill) {
-        (void)kill(pid, SIGKILL);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        return -1;
-    }
-    for (;;) {
-        pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid) {
-            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        }
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (ts_monotonic_ms() >= deadline_ms) {
-            (void)kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            return -1;
-        }
-        struct timespec nap = { .tv_sec = 0, .tv_nsec = 5 * 1000 * 1000 };
-        nanosleep(&nap, NULL);
-    }
-}
 
 static bool parse_digits(const char *s, size_t n, int *out) {
     int v = 0;
@@ -150,129 +86,11 @@ static void strip_trailing_dot(char *s) {
     }
 }
 
-/* Run argv[] without a shell and capture stdout (up to max_bytes) with a bounded timeout.
- * Returns exit code or -1 on error/timeout. */
-static int run_cmd_capture(char *const argv[], char **out_buf, size_t *out_len, size_t max_bytes) {
-    if (out_buf) *out_buf = NULL;
-    if (out_len) *out_len = 0;
-
-    int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) != 0) return -1;
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -1;
-    }
-    if (pid == 0) {
-        int dn = open("/dev/null", O_RDONLY);
-        if (dn >= 0) {
-            (void)dup2(dn, STDIN_FILENO);
-            if (dn > 2) close(dn);
-        }
-        close(pipefd[0]);
-        (void)dup2(pipefd[1], STDOUT_FILENO);
-        (void)dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[1]);
-        ts_close_fds_from(3);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-
-    close(pipefd[1]);
-    int fl = fcntl(pipefd[0], F_GETFL, 0);
-    if (fl >= 0) {
-        (void)fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
-    }
-
-    size_t cap = 4096;
-    size_t len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
-        close(pipefd[0]);
-        (void)ts_reap_child_until(pid, 0, true);
-        return -1;
-    }
-
-    const int64_t deadline = ts_monotonic_ms() + TR_TS_CMD_TIMEOUT_MS;
-    bool timed_out = false;
-    bool io_err = false;
-
-    for (;;) {
-        int64_t rem = deadline - ts_monotonic_ms();
-        if (rem <= 0) {
-            timed_out = true;
-            break;
-        }
-        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, (int)rem);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            io_err = true;
-            break;
-        }
-        if (pr == 0) {
-            timed_out = true;
-            break;
-        }
-        if (pfd.revents & (POLLIN | POLLHUP)) {
-            if (len + 1024 >= cap && cap < max_bytes) {
-                size_t ncap = cap * 2;
-                if (ncap > max_bytes) ncap = max_bytes;
-                char *nb = (char *)realloc(buf, ncap);
-                if (nb) {
-                    buf = nb;
-                    cap = ncap;
-                }
-            }
-            if (len + 1 >= cap) {
-                char discard[1024];
-                ssize_t r = read(pipefd[0], discard, sizeof(discard));
-                if (r == 0) break;
-                if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                    io_err = true;
-                    break;
-                }
-                continue;
-            }
-            ssize_t r = read(pipefd[0], buf + len, cap - len - 1);
-            if (r > 0) {
-                len += (size_t)r;
-            } else if (r == 0) {
-                break;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                io_err = true;
-                break;
-            }
-        } else if (pfd.revents & (POLLERR | POLLNVAL)) {
-            io_err = true;
-            break;
-        }
-    }
-
-    buf[len] = '\0';
-    close(pipefd[0]);
-
-    if (timed_out || io_err) {
-        (void)ts_reap_child_until(pid, 0, true);
-        free(buf);
-        return -1;
-    }
-
-    int exit_code = ts_reap_child_until(pid, deadline, false);
-    if (exit_code < 0) {
-        free(buf);
-        return -1;
-    }
-
-    if (out_buf) {
-        *out_buf = buf;
-    } else {
-        free(buf);
-    }
-    if (out_len) *out_len = len;
-    return exit_code;
+static int run_cmd_capture(const char *const argv[], char **out_buf, size_t *out_len, size_t max_bytes) {
+    int exit_code = -1;
+    int rc = tr_proc_capture(argv, TR_TS_CMD_TIMEOUT_MS, max_bytes,
+                             true, out_buf, out_len, &exit_code);
+    return (rc == 0) ? exit_code : -1;
 }
 
 static void extract_ips(const tr_jv_t *ips_arr, char *ipv4, size_t v4_cap, char *ipv6, size_t v6_cap) {
@@ -294,7 +112,7 @@ int tr_tailscale_query(tr_ts_status_t *out, uint16_t https_port) {
     memset(out, 0, sizeof(*out));
     if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
 
-    char *argv[] = { "tailscale", "status", "--json", NULL };
+    const char *argv[] = { "tailscale", "status", "--json", NULL };
     char *raw = NULL;
     size_t raw_len = 0;
     int rc = run_cmd_capture(argv, &raw, &raw_len, 2 * 1024 * 1024);
@@ -385,7 +203,7 @@ int tr_tailscale_serve_start(uint16_t local_port, uint16_t https_port, char *err
     snprintf(https_arg, sizeof(https_arg), "--https=%u", (unsigned)https_port);
     snprintf(target_arg, sizeof(target_arg), "http://127.0.0.1:%u", (unsigned)local_port);
 
-    char *argv[] = { "tailscale", "serve", "--bg", https_arg, target_arg, NULL };
+    const char *argv[] = { "tailscale", "serve", "--bg", https_arg, target_arg, NULL };
     char *out = NULL;
     size_t out_len = 0;
     int rc = run_cmd_capture(argv, &out, &out_len, 8192);
@@ -411,7 +229,7 @@ int tr_tailscale_serve_stop(uint16_t https_port) {
     if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
     char https_arg[32];
     snprintf(https_arg, sizeof(https_arg), "--https=%u", (unsigned)https_port);
-    char *argv[] = { "tailscale", "serve", https_arg, "off", NULL };
+    const char *argv[] = { "tailscale", "serve", https_arg, "off", NULL };
     int rc = run_cmd_capture(argv, NULL, NULL, 4096);
     return rc == 0 ? 0 : -1;
 }

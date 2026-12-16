@@ -276,3 +276,145 @@ test('keyboardInset adds bottom pan slack when zoomed in and clamps back on dism
   h.view.setKeyboardInset(0);
   assert.ok(Math.abs(h.view.frame.top - normalMinTop) < 1e-9);
 });
+
+test('keyboardInset removes excess automatic shift when keyboard height shrinks', () => {
+  const h = createHarness({ stageRect: { left: 0, top: 0, width: 390, height: 844 }, videoWidth: 1280, videoHeight: 720 });
+  const baseTop = h.view.frame.top;
+  const anchorNormY = (514.14 - baseTop) / h.view.frame.height;
+  const currentAnchorY = () => h.view.frame.top + anchorNormY * h.view.frame.height;
+
+  // Inset 442, margin 36 -> safeBottom = 366; anchor 514.14 shifts up by 148.14px.
+  h.view.setKeyboardInset(442, currentAnchorY(), 36);
+  assert.ok(Math.abs(currentAnchorY() - 366) < 1e-6);
+  assert.ok(Math.abs(h.view.frame.top - (baseTop - 148.14)) < 1e-6);
+
+  // Partial shrink: inset 380 -> safeBottom = 428; excess shift reduced so anchor sits at 428.
+  h.view.setKeyboardInset(380, currentAnchorY(), 36);
+  assert.ok(Math.abs(currentAnchorY() - 428) < 1e-6);
+  assert.ok(Math.abs(h.view.frame.top - (baseTop - 86.14)) < 1e-6);
+
+  // Full shrink above anchor: inset 242 -> safeBottom = 566 > 514.14; returns to baseTop.
+  h.view.setKeyboardInset(242, currentAnchorY(), 36);
+  assert.ok(Math.abs(h.view.frame.top - baseTop) < 1e-6);
+});
+
+test('keyboardInset preserves baseline across resize at scale 1 and removes excess shift on shrink', () => {
+  const h = createHarness({ stageRect: { left: 0, top: 0, width: 390, height: 844 }, videoWidth: 1280, videoHeight: 720 });
+  const baseTop = h.view.frame.top;
+  const anchorNormY = (514.14 - baseTop) / h.view.frame.height;
+  const currentAnchorY = () => h.view.frame.top + anchorNormY * h.view.frame.height;
+
+  h.view.setKeyboardInset(442, currentAnchorY(), 36);
+  const shiftedTop = h.view.frame.top;
+  assert.ok(shiftedTop < baseTop - 140);
+
+  // Resize while keyboard is open at scale 1 keeps the shifted position and baseline intact.
+  h.triggerWindowResize();
+  assert.ok(Math.abs(h.view.frame.top - shiftedTop) < 1e-6);
+
+  // Shrinking keyboard above original anchor returns frame to exact centered baseTop.
+  h.view.setKeyboardInset(242, currentAnchorY(), 36);
+  assert.ok(Math.abs(h.view.frame.top - baseTop) < 1e-6);
+});
+
+test('keyboardInset preserves baseline across stage dimension resize while zoomed and matches no-keyboard reference on dismiss', () => {
+  const ref = createHarness({ stageRect: { left: 0, top: 0, width: 390, height: 844 }, videoWidth: 1920, videoHeight: 1080 });
+  ref.view.zoomAt(5, { x: 195, y: 422 });
+  ref.setStageRect({ left: 0, top: 0, width: 390, height: 1000 });
+  ref.triggerWindowResize();
+  const expectedTop = ref.view.frame.top;
+
+  const h = createHarness({ stageRect: { left: 0, top: 0, width: 390, height: 844 }, videoWidth: 1920, videoHeight: 1080 });
+  h.view.zoomAt(5, { x: 195, y: 422 });
+  h.view.setKeyboardInset(340, 900, 36);
+  assert.ok(h.view.frame.top < -500);
+
+  // Resize stage to 390x1000 while zoomed + keyboard open, sync avoidance, then dismiss.
+  h.setStageRect({ left: 0, top: 0, width: 390, height: 1000 });
+  h.triggerWindowResize();
+  h.view.setKeyboardInset(340, 620, 36);
+  h.view.setKeyboardInset(0);
+  assert.ok(Math.abs(h.view.frame.top - expectedTop) < 1e-6);
+});
+
+test('keyboardInset does not accumulate autoKbShiftY across repeated subpixel <=0.5px calls', () => {
+  const h = createHarness({ stageRect: { left: 0, top: 0, width: 390, height: 844 }, videoWidth: 1920, videoHeight: 1080 });
+  h.view.zoomAt(5, { x: 195, y: 422 });
+  const beforeKbTop = h.view.frame.top;
+
+  // safeBottom = 844 - 340 - 36 = 468; anchor 468.4 needs 0.4px <= 0.5px threshold (skipped).
+  for (let i = 0; i < 100; i++) {
+    h.view.setKeyboardInset(340, 468.4, 36);
+  }
+  assert.ok(Math.abs(h.view.frame.top - beforeKbTop) < 1e-6);
+
+  // Dismissing keyboard must leave frame at exact pre-keyboard top (-126.4375).
+  h.view.setKeyboardInset(0);
+  assert.ok(Math.abs(h.view.frame.top - beforeKbTop) < 1e-6);
+});
+
+test('keyboardInset preserves baseline across temporary 0x0 stage while zoomed', () => {
+  const h = createHarness({ stageRect: { left: 0, top: 0, width: 390, height: 844 }, videoWidth: 1920, videoHeight: 1080 });
+  h.view.zoomAt(5, { x: 195, y: 422 });
+  const beforeKbTop = h.view.frame.top;
+
+  h.view.setKeyboardInset(340, 900, 36);
+  const shiftedTop = h.view.frame.top;
+  assert.ok(shiftedTop < beforeKbTop - 100);
+
+  // Transient 0x0 stage while zoomed + keyboard open, then restore stage dimensions.
+  h.setStageRect({ left: 0, top: 0, width: 0, height: 0 });
+  h.triggerWindowResize();
+  assert.equal(h.view.frame, null);
+
+  h.setStageRect({ left: 0, top: 0, width: 390, height: 844 });
+  h.triggerWindowResize();
+  assert.ok(Math.abs(h.view.frame.top - shiftedTop) < 1e-6);
+
+  // Dismissing keyboard must restore exact pre-keyboard top (-126.4375).
+  h.view.setKeyboardInset(0);
+  assert.ok(Math.abs(h.view.frame.top - beforeKbTop) < 1e-6);
+});
+
+test('keyboardInset allows full one-row margin clearance for bottom anchor on full-height portrait video', () => {
+  const h = createHarness({ stageRect: { left: 0, top: 0, width: 390, height: 845 }, videoWidth: 390, videoHeight: 845 });
+  assert.equal(h.view.frame.top, 0);
+  assert.equal(h.view.frame.height, 845);
+
+  const anchorNormY = 835 / 845;
+  h.view.setKeyboardInset(442, 835, 36);
+  const movedAnchorY = h.view.frame.top + anchorNormY * h.view.frame.height;
+  // safeBottom = 845 - 442 - 36 = 367; anchor must reach exact 367 instead of clamping at 393.
+  assert.ok(Math.abs(movedAnchorY - 367) < 1e-6, `expected anchor at 367, got ${movedAnchorY}`);
+
+  h.view.setKeyboardInset(0);
+  assert.ok(Math.abs(h.view.frame.top) < 1e-6);
+});
+
+test('keyboardInset reapplies avoidance via ResizeObserver on stage shrink and 0x0 restore at scale 1', () => {
+  const h = createHarness({ stageRect: { left: 0, top: 0, width: 390, height: 844 }, videoWidth: 1280, videoHeight: 720 });
+  const baseTop = h.view.frame.top;
+  const baseHeight = h.view.frame.height;
+  const anchorNormY = (514 - baseTop) / baseHeight;
+
+  h.view.setKeyboardInset(442, 514, 36);
+  const anchorAt844 = h.view.frame.top + anchorNormY * h.view.frame.height;
+  assert.ok(Math.abs(anchorAt844 - 366) < 1e-6);
+
+  // Shrink ONLY the stage via ResizeObserver (no window resize event).
+  h.setStageRect({ left: 0, top: 0, width: 390, height: 700 });
+  const anchorAt700 = h.view.frame.top + anchorNormY * h.view.frame.height;
+  // safeBottom = 700 - 442 - 36 = 222
+  assert.ok(Math.abs(anchorAt700 - 222) < 1e-6, `expected anchor at 222, got ${anchorAt700}`);
+
+  // Transient 0x0 -> 390x844 restore via ResizeObserver at scale 1 while keyboard stays open.
+  h.setStageRect({ left: 0, top: 0, width: 0, height: 0 });
+  assert.equal(h.view.frame, null);
+
+  h.setStageRect({ left: 0, top: 0, width: 390, height: 844 });
+  const anchorRestored = h.view.frame.top + anchorNormY * h.view.frame.height;
+  assert.ok(Math.abs(anchorRestored - 366) < 1e-6, `expected anchor restored to 366, got ${anchorRestored}`);
+
+  h.view.setKeyboardInset(0);
+  assert.ok(Math.abs(h.view.frame.top - baseTop) < 1e-6);
+});

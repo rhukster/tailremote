@@ -8,108 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-#if defined(_MSC_VER)
-#include <BaseTsd.h>
-typedef SSIZE_T ssize_t;
-#endif
-#ifndef strncasecmp
-#define strncasecmp _strnicmp
-#endif
-#ifndef strcasecmp
-#define strcasecmp _stricmp
-#endif
-typedef SOCKET tailrtc_sock_t;
-#define TAILRTC_INVALID_SOCK INVALID_SOCKET
-#define tailrtc_sock_is_valid(s) ((s) != INVALID_SOCKET)
-#define tailrtc_sock_close(s) closesocket(s)
-
-typedef CRITICAL_SECTION tailrtc_mutex_t;
-static inline void tailrtc_mutex_init(tailrtc_mutex_t *m) { InitializeCriticalSection(m); }
-static inline void tailrtc_mutex_destroy(tailrtc_mutex_t *m) { DeleteCriticalSection(m); }
-static inline void tailrtc_mutex_lock(tailrtc_mutex_t *m) { EnterCriticalSection(m); }
-static inline void tailrtc_mutex_unlock(tailrtc_mutex_t *m) { LeaveCriticalSection(m); }
-
-typedef INIT_ONCE tailrtc_once_t;
-#define TAILRTC_ONCE_INIT INIT_ONCE_STATIC_INIT
-static inline BOOL CALLBACK tailrtc_once_trampoline(PINIT_ONCE once, PVOID param, PVOID *ctx)
-{
-    (void)once;
-    (void)ctx;
-    void (*fn)(void) = (void (*)(void))(uintptr_t)param;
-    fn();
-    return TRUE;
-}
-static inline void tailrtc_once(tailrtc_once_t *once, void (*fn)(void))
-{
-    (void)InitOnceExecuteOnce(once, tailrtc_once_trampoline, (PVOID)(uintptr_t)fn, NULL);
-}
-
-static inline ssize_t tailrtc_sendto(tailrtc_sock_t s, const void *buf, size_t len, int flags,
-                                     const struct sockaddr *addr, socklen_t alen)
-{
-    return (ssize_t)sendto(s, (const char *)buf, (int)len, flags, addr, (int)alen);
-}
-static inline ssize_t tailrtc_recvfrom(tailrtc_sock_t s, void *buf, size_t len, int flags,
-                                       struct sockaddr *addr, socklen_t *alen)
-{
-    int ialen = alen ? (int)*alen : 0;
-    int n = recvfrom(s, (char *)buf, (int)len, flags, addr, alen ? &ialen : NULL);
-    if (alen) *alen = (socklen_t)ialen;
-    return (ssize_t)n;
-}
-static inline int tailrtc_setsockopt(tailrtc_sock_t s, int level, int opt, const void *val, socklen_t len)
-{
-    return setsockopt(s, level, opt, (const char *)val, (int)len);
-}
-int tailrtc_cng_random(void *ctx, unsigned char *buf, size_t len);
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <pthread.h>
-#include <sys/socket.h>
-#include <unistd.h>
-typedef int tailrtc_sock_t;
-#define TAILRTC_INVALID_SOCK (-1)
-#define tailrtc_sock_is_valid(s) ((s) >= 0)
-#define tailrtc_sock_close(s) close(s)
-
-typedef pthread_mutex_t tailrtc_mutex_t;
-static inline void tailrtc_mutex_init(tailrtc_mutex_t *m) { pthread_mutex_init(m, NULL); }
-static inline void tailrtc_mutex_destroy(tailrtc_mutex_t *m) { pthread_mutex_destroy(m); }
-static inline void tailrtc_mutex_lock(tailrtc_mutex_t *m) { pthread_mutex_lock(m); }
-static inline void tailrtc_mutex_unlock(tailrtc_mutex_t *m) { pthread_mutex_unlock(m); }
-
-typedef pthread_once_t tailrtc_once_t;
-#define TAILRTC_ONCE_INIT PTHREAD_ONCE_INIT
-#if defined(__APPLE__)
-int tailrtc_apple_random(void *ctx, unsigned char *buf, size_t len);
-#else
-int tailrtc_linux_random(void *ctx, unsigned char *buf, size_t len);
-#endif
-static inline void tailrtc_once(tailrtc_once_t *once, void (*fn)(void)) { pthread_once(once, fn); }
-
-static inline ssize_t tailrtc_sendto(tailrtc_sock_t s, const void *buf, size_t len, int flags,
-                                     const struct sockaddr *addr, socklen_t alen)
-{
-    return sendto(s, buf, len, flags, addr, alen);
-}
-static inline ssize_t tailrtc_recvfrom(tailrtc_sock_t s, void *buf, size_t len, int flags,
-                                       struct sockaddr *addr, socklen_t *alen)
-{
-    return recvfrom(s, buf, len, flags, addr, alen);
-}
-static inline int tailrtc_setsockopt(tailrtc_sock_t s, int level, int opt, const void *val, socklen_t len)
-{
-    return setsockopt(s, level, opt, val, len);
-}
-#endif
+#include "tailrtc_platform.h"
 
 /* ---- Slab ring buffer (zero malloc on hot RTP send path) ---- */
 #define TAILRTC_SLAB_SLOTS 1024u
@@ -305,13 +204,15 @@ int tailrtc_stun_build_binding_request(const char *remote_ufrag,
                                        uint8_t *out_buf,
                                        size_t out_cap);
 
-/* ---- DTLS (Mbed TLS 3.6.4) ---- */
+/* ---- DTLS ---- */
+#define TAILRTC_SRTP_AES128_CM_HMAC_SHA1_80 0x0001u
+
 typedef struct tailrtc_dtls_s tailrtc_dtls_t;
 
 typedef int (*tailrtc_dtls_send_cb_t)(void *ctx, const uint8_t *buf, size_t len);
 
 typedef struct tailrtc_srtp_keys_s {
-    uint16_t profile; /* MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80 etc. */
+    uint16_t profile; /* TAILRTC_SRTP_AES128_CM_HMAC_SHA1_80 */
     uint8_t local_key[32];
     size_t local_key_len; /* key + salt */
     uint8_t remote_key[32];
@@ -362,6 +263,7 @@ typedef struct tailrtc_rtp_sender_s {
     uint8_t playout_delay_ext_id; /* 1..14 to emit RFC 8285 playout-delay ext, 0 = disabled */
     uint8_t twcc_ext_id;          /* 1..14 to emit RFC 8285 transport-wide-cc ext, 0 = disabled */
     uint16_t max_payload;         /* e.g. 1180 */
+    atomic_uint playout_delay_packed; /* (min_10ms << 12) | max_10ms */
     uint32_t packets_sent;
     uint32_t octets_sent;
     uint32_t last_rtp_ts;
@@ -375,6 +277,13 @@ void tailrtc_rtp_sender_init(tailrtc_rtp_sender_t *sender,
 
 void tailrtc_rtp_sender_set_playout_delay(tailrtc_rtp_sender_t *sender,
                                           uint8_t ext_id);
+
+void tailrtc_rtp_sender_set_playout_delay_bounds(tailrtc_rtp_sender_t *sender,
+                                                 unsigned min_10ms,
+                                                 unsigned max_10ms);
+
+void tailrtc_rtp_sender_update_playout_delay(tailrtc_rtp_sender_t *sender,
+                                             double rtt_ms);
 
 void tailrtc_rtp_sender_set_twcc(tailrtc_rtp_sender_t *sender,
                                  uint8_t ext_id);
@@ -468,146 +377,7 @@ void tailrtc_rtcp_parse_compound(const uint8_t *pkt,
                                  tailrtc_rtcp_fir_state_t *fir_state,
                                  tailrtc_rtcp_events_t *out_events);
 
-/* ---- Pure C11 TWCC + Trendline Delay-Based GCC BWE ---- */
-#define TAILRTC_BWE_PKT_RING 4096u
-#define TAILRTC_BWE_PKT_MASK (TAILRTC_BWE_PKT_RING - 1u)
-#define TAILRTC_BWE_FB_WIN   16384u
-#define TAILRTC_BWE_FB_MASK  (TAILRTC_BWE_FB_WIN - 1u)
-#define TAILRTC_BWE_TREND_WINDOW 20u
-#define TAILRTC_BWE_ACK_WINDOW 64u
-
-typedef enum {
-    TAILRTC_BW_NORMAL = 0,
-    TAILRTC_BW_UNDERUSE = 1,
-    TAILRTC_BW_OVERUSE = 2
-} tailrtc_bw_usage_t;
-
-typedef struct tailrtc_bwe_sent_pkt_s {
-    uint16_t twcc_seq;
-    uint16_t size_bytes;
-    uint8_t valid;
-    uint8_t is_rtx;
-    uint8_t reported;
-    int64_t send_time_us;
-} tailrtc_bwe_sent_pkt_t;
-
-typedef struct tailrtc_bwe_burst_s {
-    int valid;
-    int64_t first_send_us;
-    int64_t last_send_us;
-    int64_t first_recv_us;
-    int64_t last_recv_us;
-} tailrtc_bwe_burst_t;
-
-typedef struct tailrtc_bwe_trend_pt_s {
-    double arrival_ms;
-    double smoothed_delay_ms;
-} tailrtc_bwe_trend_pt_t;
-
-typedef struct tailrtc_bwe_ack_sample_s {
-    int64_t time_us;
-    uint32_t bytes;
-} tailrtc_bwe_ack_sample_t;
-
-typedef struct tailrtc_bwe_s {
-    uint32_t min_bps;
-    uint32_t max_bps;
-    uint32_t delay_target_bps;
-    uint32_t loss_target_bps;
-    uint32_t target_bps;
-    uint32_t last_notified_bps;
-    int64_t last_notify_us;
-
-    tailrtc_bwe_sent_pkt_t sent_ring[TAILRTC_BWE_PKT_RING];
-    uint64_t fb_reported[TAILRTC_BWE_FB_WIN / 64u];
-    uint16_t last_sent_seq;
-    uint8_t has_sent_seq;
-
-    /* Reference time unwrapping for 24-bit TWCC ref_time (64 ms units) */
-    int has_ref_time;
-    int32_t last_ref_time_24;
-    int64_t ref_time_base_us;
-
-    /* 5 ms send-burst inter-arrival state */
-    tailrtc_bwe_burst_t prev_burst;
-    tailrtc_bwe_burst_t cur_burst;
-
-    /* Trendline delay estimator */
-    double accumulated_delay_ms;
-    double smoothed_delay_ms;
-    double first_arrival_ms;
-    int has_first_arrival;
-    double last_trend_arrival_ms;
-    double prev_modified_trend;
-    double threshold_ms;
-    double overuse_time_ms;
-    int overuse_counter;
-    uint32_t num_deltas;
-    tailrtc_bwe_trend_pt_t trend_hist[TAILRTC_BWE_TREND_WINDOW];
-    size_t trend_count;
-    size_t trend_head;
-    tailrtc_bw_usage_t bw_state;
-
-    /* AIMD rate controller */
-    int rate_state; /* 0 = INCREASE, 1 = HOLD, 2 = DECREASE */
-    int64_t last_rate_update_us;
-    int64_t last_overuse_us;
-    int64_t last_decrease_us;
-    int64_t fb_max_send_us;
-    int has_fb_max_send;
-    int had_overuse;
-    int was_idle_alr;
-    int64_t idle_exit_us;
-    int64_t burst_ramp_until_us;
-
-    /* Acknowledged bitrate estimator (350 ms sliding window + 120 ms fast window) */
-    tailrtc_bwe_ack_sample_t ack_ring[TAILRTC_BWE_ACK_WINDOW];
-    size_t ack_head;
-    size_t ack_count;
-    double acked_bps;
-    double fast_acked_bps;
-
-    /* Relative one-way queuing delay tracker (2-bucket windowed min-OWD) */
-    int has_owd;
-    int64_t owd_win_cur_us;
-    int64_t owd_win_prev_us;
-    int64_t owd_win_start_us;
-    int64_t owd_anchor_us;
-    int64_t last_owd_change_us;
-    int64_t qdelay_high_since_us;
-    double qdelay_ms;
-
-    /* Sent bitrate estimator (350 ms sliding window, 20 ms buckets) */
-    tailrtc_bwe_ack_sample_t sent_rate_ring[TAILRTC_BWE_ACK_WINDOW];
-    size_t sent_rate_head;
-    size_t sent_rate_count;
-    int64_t sent_bucket_start_us;
-    double sent_bps;
-
-    /* Loss-based controller */
-    uint32_t loss_win_recv;
-    uint32_t loss_win_lost;
-    int64_t loss_win_start_us;
-    int64_t last_loss_decrease_us;
-    double last_loss_rate;
-} tailrtc_bwe_t;
-
-void tailrtc_bwe_init(tailrtc_bwe_t *bwe, uint32_t min_bps, uint32_t max_bps);
-void tailrtc_bwe_set_limits(tailrtc_bwe_t *bwe, uint32_t min_bps, uint32_t max_bps);
-int tailrtc_bwe_on_initial_rtt(tailrtc_bwe_t *bwe, double rtt_ms, uint32_t *out_new_target_bps);
-void tailrtc_bwe_on_packet_sent(tailrtc_bwe_t *bwe,
-                                uint16_t twcc_seq,
-                                int64_t send_time_us,
-                                uint16_t size_bytes,
-                                int is_rtx);
-
-/* Processes an RTCP TWCC feedback packet (PT=205, FMT=15).
- * Returns 1 if target bitrate should be notified to encoder, 0 otherwise, <0 on malformed packet. */
-int tailrtc_bwe_on_twcc_feedback(tailrtc_bwe_t *bwe,
-                                 const uint8_t *pkt,
-                                 size_t len,
-                                 int64_t now_us,
-                                 uint32_t *out_new_target_bps);
+#include "tailrtc_bwe.h"
 
 /* ---- Pure C11 SCTP-over-DTLS (RFC 4960/8261) + DCEP (RFC 8832) ---- */
 #define TAILRTC_SCTP_MAX_MSG_SIZE 262144u
@@ -753,6 +523,9 @@ struct tailrtc_s {
     int tx_mid_frame;
     uint32_t tx_mid_frame_ts;
     uint64_t socket_stall_since_ms;
+    uint64_t last_impairment_us;
+    uint64_t last_slab_flush_ms;
+    int playout_elevated;
     tailrtc_bwe_t bwe;
     tailrtc_rtp_hist_entry_t rtp_history[TAILRTC_HISTORY_SLOTS];
 
@@ -796,7 +569,6 @@ struct tailrtc_s {
     uint32_t available_outgoing_bitrate_bps;
     uint32_t target_bitrate_bps;
     tailrtc_video_codec_t negotiated_codec;
-    uint8_t negotiated_h264_pt;
     uint8_t negotiated_video_pt;
     uint8_t negotiated_rtx_pt;
     uint8_t negotiated_twcc_ext_id;
@@ -804,8 +576,16 @@ struct tailrtc_s {
     char negotiated_fmtp[128];
 };
 
-/* Core session helpers (tailrtc.c) */
+/* Crypto helpers (tailrtc_crypto.c) */
 int tailrtc_random_bytes(uint8_t *out, size_t len);
+void tailrtc_zeroize(void *buf, size_t len);
+int tailrtc_hmac_sha1(const uint8_t *key, size_t key_len,
+                      const uint8_t *data, size_t data_len,
+                      uint8_t out[20]);
+int tailrtc_hmac_sha256(const uint8_t *key, size_t key_len,
+                        const uint8_t *data, size_t data_len,
+                        uint8_t out[32]);
+/* Core session resources (tailrtc.c) */
 void tailrtc_free_resources(tailrtc_t *rtc);
 
 /* Transport & I/O loop (tailrtc_transport.c) */
@@ -826,6 +606,7 @@ int tailrtc_transport_start_io(tailrtc_t *rtc);
 
 /* Media TX/RX, pacer, NACK/RTX, RTCP (tailrtc_media.c) */
 int tailrtc_maybe_send_rtcp_sr(tailrtc_t *rtc);
+void tailrtc_update_playout_delay(tailrtc_t *rtc, double rtt_ms);
 void tailrtc_handle_rtcp_packet(tailrtc_t *rtc, uint8_t *rx_buf, size_t len);
 void tailrtc_drain_audio_ring(tailrtc_t *rtc);
 int tailrtc_drain_tx_slab(tailrtc_t *rtc);

@@ -206,7 +206,7 @@ public static class TailRemoteResEmbed {
         }
         $lzmaPath=Join-Path $stage 'payload.trl1'
         $lzmaScript = @'
-import io, lzma, os, struct, sys, tarfile
+import hashlib, io, lzma, os, struct, sys, tarfile
 
 bundle_dir, dst_path = sys.argv[1], sys.argv[2]
 base_dir = os.path.dirname(bundle_dir)
@@ -242,16 +242,18 @@ with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
 raw = tar_buf.getvalue()
 if not raw or len(raw) > 128 * 1024 * 1024:
     raise RuntimeError(f"Invalid payload.tar size: {len(raw)}")
+raw_sha256 = hashlib.sha256(raw).hexdigest()
 
-lc, lp, pb = 3, 0, 2
+lc, lp, pb = 3, 0, 1
 dict_size = 16 * 1024 * 1024
 filters = [
     {"id": lzma.FILTER_X86},
     {"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "lc": lc, "lp": lp, "pb": pb, "dict_size": dict_size},
 ]
 comp = lzma.compress(raw, format=lzma.FORMAT_RAW, filters=filters)
-if lzma.decompress(comp, format=lzma.FORMAT_RAW, filters=filters) != raw:
-    raise RuntimeError("LZMA1+BCJ self-check failed")
+decomp = lzma.decompress(comp, format=lzma.FORMAT_RAW, filters=filters)
+if hashlib.sha256(decomp).hexdigest() != raw_sha256 or decomp != raw:
+    raise RuntimeError("LZMA1+BCJ round-trip SHA-256 verification failed")
 
 prop = lc + lp * 9 + pb * 45
 header = struct.pack("<4sBIQ", b"TRL1", prop, dict_size, len(raw))

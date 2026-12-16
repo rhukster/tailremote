@@ -482,7 +482,8 @@ test('trackpadGain scales monotonically with frame width and step size', () => {
 
 test('createDesktopView handles fit vs actual pixel scaling and scroll offsets', () => {
   let resizeCb = null;
-  globalThis.devicePixelRatio = 2;
+  let densityCb = null;
+  let lastQuery = null;
   globalThis.window = {
     devicePixelRatio: 2,
     addEventListener() {},
@@ -491,11 +492,16 @@ test('createDesktopView handles fit vs actual pixel scaling and scroll offsets',
     constructor(cb) { resizeCb = cb; }
     observe() {}
   };
-  globalThis.matchMedia = () => ({ addEventListener() {} });
+  globalThis.matchMedia = (q) => {
+    lastQuery = q;
+    return { addEventListener(_evt, cb) { densityCb = cb; } };
+  };
 
   const stageClasses = makeClassList();
   let scrolledTo = null;
   const stage = {
+    offsetWidth: 1000,
+    offsetHeight: 600,
     clientWidth: 1000,
     clientHeight: 600,
     scrollLeft: 0,
@@ -521,14 +527,16 @@ test('createDesktopView handles fit vs actual pixel scaling and scroll offsets',
   assert.equal(stageClasses.contains('desktopView'), true);
   assert.equal(extent.hidden, false);
   assert.equal(view.viewMode, 'fit');
+  assert.equal(lastQuery, '(resolution: 2dppx)');
 
-  // Fit mode: min(1000/3840, 600/2160) = 1000/3840 -> 1000 x 562.5
+  // Fit mode: 1000 x 562.5 inside 1000 x 600 at DPR 2 -> 75px physical gutter snaps to 37 phys px (18.5 CSS px)
   assert.ok(Math.abs(view.frame.width - 1000) < 1e-6);
   assert.ok(Math.abs(view.frame.height - 562.5) < 1e-6);
-  assert.ok(Math.abs(view.frame.left - 10) < 1e-6);
-  assert.ok(Math.abs(view.frame.top - (20 + (600 - 562.5) / 2)) < 1e-6);
+  assert.equal(view.frame.left, 10);
+  assert.equal(view.frame.top, 20 + 18.5);
+  assert.equal(video.style.transform, 'translate(0px,18.5px)');
 
-  // Switch to actual mode with hostScale=2 -> 1920 x 1080
+  // Switch to actual mode at DPR 2 -> 1920 x 1080 CSS px (3840 x 2160 physical px)
   view.setViewMode('actual');
   assert.equal(view.viewMode, 'actual');
   assert.equal(stageClasses.contains('actualPixels'), true);
@@ -544,18 +552,20 @@ test('createDesktopView handles fit vs actual pixel scaling and scroll offsets',
   assert.equal(view.frame.left, 10 - 120);
   assert.equal(view.frame.top, 20 - 80);
 
-  // Fallback to devicePixelRatio when hostScale is 0
-  hostScale = 0;
-  globalThis.devicePixelRatio = 1.5;
-  resizeCb?.();
+  // Dynamic DPR change re-measures actual mode and re-arms density listener
+  globalThis.window.devicePixelRatio = 1.5;
+  densityCb?.();
+  assert.equal(lastQuery, '(resolution: 1.5dppx)');
   assert.equal(view.frame.width, 3840 / 1.5);
   assert.equal(view.frame.height, 2160 / 1.5);
 
-  // Zero video dimensions produce null frame
+  // Zero video dimensions produce null frame and zeroed styles
   video.videoWidth = 0;
   video.videoHeight = 0;
   resizeCb?.();
   assert.equal(view.frame, null);
+  assert.equal(extent.style.width, '0px');
+  assert.equal(video.style.width, '0px');
 
   // Switch back to fit mode clears actualPixels
   video.videoWidth = 1920;
@@ -563,4 +573,126 @@ test('createDesktopView handles fit vs actual pixel scaling and scroll offsets',
   view.setViewMode('fit');
   assert.equal(stageClasses.contains('actualPixels'), false);
   assert.ok(Math.abs(view.frame.width - 1000) < 1e-6);
+});
+
+test('createDesktopView preserves physical pixel alignment across DPR, odd gutters, and fractional zoom', () => {
+  let resizeCb = null;
+  globalThis.window = {
+    devicePixelRatio: 2,
+    addEventListener() {},
+  };
+  globalThis.ResizeObserver = class {
+    constructor(cb) { resizeCb = cb; }
+    observe() {}
+  };
+  globalThis.matchMedia = () => ({ addEventListener() {} });
+
+  let rect = { left: 0, top: 0, width: 1200, height: 800 };
+  const stage = {
+    offsetWidth: 1200,
+    offsetHeight: 800,
+    clientWidth: 1200,
+    clientHeight: 800,
+    scrollLeft: 0,
+    scrollTop: 0,
+    classList: makeClassList(),
+    getBoundingClientRect: () => rect,
+    scrollTo(x, y) { this.scrollLeft = x; this.scrollTop = y; },
+  };
+  const video = {
+    videoWidth: 1920,
+    videoHeight: 1080,
+    style: {},
+    addEventListener() {},
+  };
+  const extent = { hidden: true, style: {} };
+  let hostScale = 1;
+  const view = createDesktopView(stage, video, extent, () => hostScale);
+  const viewResizeCb = resizeCb;
+
+  // Actual mode snaps dpr/hostScale to an integer physical pixel ratio
+  view.setViewMode('actual');
+  const cases = [
+    { dpr: 2, host: 1, pixelRatio: 2 },
+    { dpr: 2, host: 2, pixelRatio: 1 },
+    { dpr: 2, host: 1.25, pixelRatio: 2 },
+    { dpr: 2, host: 1.5, pixelRatio: 1 },
+    { dpr: 1, host: 1.25, pixelRatio: 1 },
+    { dpr: 1, host: 1.5, pixelRatio: 1 },
+    { dpr: 1, host: 2, pixelRatio: 1 },
+    { dpr: 1.5, host: 1, pixelRatio: 2 },
+    { dpr: 1.25, host: 1, pixelRatio: 1 },
+    { dpr: 2, host: 0, pixelRatio: 2 },
+    { dpr: 2, host: -1, pixelRatio: 2 },
+    { dpr: 2, host: Number.NaN, pixelRatio: 2 },
+  ];
+  for (const { dpr, host, pixelRatio } of cases) {
+    globalThis.window.devicePixelRatio = dpr;
+    hostScale = host;
+    viewResizeCb();
+    const expectedW = (1920 * pixelRatio) / dpr;
+    const expectedH = (1080 * pixelRatio) / dpr;
+    assert.ok(Math.abs(view.frame.width - expectedW) < 1e-6);
+    assert.ok(Math.abs(view.frame.height - expectedH) < 1e-6);
+    assert.ok(Math.abs(view.frame.width * dpr - Math.round(view.frame.width * dpr)) < 1e-6);
+    assert.ok(Math.abs(view.frame.height * dpr - Math.round(view.frame.height * dpr)) < 1e-6);
+  }
+
+  // Omitted getHostScale defaults to 1
+  globalThis.window.devicePixelRatio = 2;
+  const defaultVideo = { videoWidth: 1920, videoHeight: 1080, style: {}, addEventListener() {} };
+  const defaultView = createDesktopView(stage, defaultVideo, { hidden: true, style: {} });
+  defaultView.setViewMode('actual');
+  assert.equal(defaultView.frame.width, 1920);
+  assert.equal(defaultView.frame.height, 1080);
+  resizeCb = viewResizeCb;
+
+  // Odd physical gutter snaps to integer physical pixel (0 offset for 1px gutter; 1px offset for 2px gutter)
+  view.setViewMode('fit');
+  globalThis.window.devicePixelRatio = 1;
+  rect = { left: 0, top: 0, width: 1920, height: 1081 };
+  stage.offsetWidth = stage.clientWidth = 1920;
+  stage.offsetHeight = stage.clientHeight = 1081;
+  resizeCb();
+  assert.equal(video.style.transform, 'translate(0px,0px)');
+  assert.equal(view.frame.top, 0);
+
+  rect = { left: 0, top: 0, width: 1920, height: 1082 };
+  stage.offsetHeight = stage.clientHeight = 1082;
+  resizeCb();
+  assert.equal(video.style.transform, 'translate(0px,1px)');
+  assert.equal(view.frame.top, 1);
+
+  globalThis.window.devicePixelRatio = 2;
+  rect = { left: 0, top: 0, width: 960, height: 540.5 };
+  stage.offsetWidth = stage.clientWidth = 960;
+  stage.offsetHeight = stage.clientHeight = 541;
+  resizeCb();
+  assert.equal(video.style.transform, 'translate(0px,0px)');
+  assert.equal(view.frame.top, 0);
+
+  rect = { left: 0, top: 0, width: 960, height: 541 };
+  resizeCb();
+  assert.equal(video.style.transform, 'translate(0px,0.5px)');
+  assert.equal(view.frame.top, 0.5);
+
+  // Fractional DPR bounds preserve exact physical dimensions and subtract real scrollbars
+  globalThis.window.devicePixelRatio = 1.1;
+  rect = { left: 0, top: 0, width: 1920 / 1.1, height: 1080 / 1.1 };
+  stage.offsetWidth = stage.clientWidth = 1745;
+  stage.offsetHeight = stage.clientHeight = 982;
+  resizeCb();
+  assert.ok(Math.abs(view.frame.width * 1.1 - 1920) < 1e-6);
+  assert.ok(Math.abs(view.frame.height * 1.1 - 1080) < 1e-6);
+
+  stage.clientWidth = 1733; // 12px scrollbar
+  resizeCb();
+  assert.ok(Math.abs(view.viewport.width - (1920 / 1.1 - 12)) < 1e-6);
+
+  // Zero-sized stage returns null frame without NaN
+  rect = { left: 0, top: 0, width: 0, height: 0 };
+  stage.offsetWidth = stage.clientWidth = 0;
+  stage.offsetHeight = stage.clientHeight = 0;
+  resizeCb();
+  assert.equal(view.frame, null);
 });

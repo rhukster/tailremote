@@ -7,8 +7,6 @@
 #include <sys/select.h>
 #endif
 
-#include <mbedtls/platform_util.h>
-
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
@@ -205,7 +203,7 @@ static void fire_cb_void(tailrtc_t *rtc, void (*cb)(void *))
     cb(rtc->config.user_data);
 }
 
-/* CRITICAL deadlock rule: ONLY ever call from io_thread_main (never from tailrtc_send_video_frame*). */
+/* Called from io_thread_main. */
 void tailrtc_fire_target_bitrate(tailrtc_t *rtc, uint32_t bitrate_bps)
 {
     if (!rtc->config.on_target_bitrate ||
@@ -280,7 +278,7 @@ static void maybe_apply_initial_rtt_bwe(tailrtc_t *rtc, double rtt_ms)
 static void on_dtls_completed(tailrtc_t *rtc, tailrtc_srtp_keys_t *keys)
 {
     tailrtc_srtp_t *srtp = tailrtc_srtp_create(keys);
-    mbedtls_platform_zeroize(keys, sizeof(*keys));
+    tailrtc_zeroize(keys, sizeof(*keys));
     if (!srtp) {
         notify_disconnected_once(rtc);
         return;
@@ -584,6 +582,7 @@ static void *io_thread_main(void *arg)
                                         rtc->io_rtt_ms = stun_rtt_ms;
                                     }
                                     tailrtc_mutex_unlock(&rtc->stats_lock);
+                                    tailrtc_update_playout_delay(rtc, stun_rtt_ms);
                                     if (atomic_load_explicit(&rtc->connected, memory_order_acquire)) {
                                         maybe_apply_initial_rtt_bwe(rtc, stun_rtt_ms);
                                     }
@@ -630,7 +629,6 @@ static void *io_thread_main(void *arg)
         }
 
         tailrtc_drain_audio_ring(rtc);
-        tx_backpressure = tailrtc_drain_tx_slab(rtc);
 
         if (rtc->sctp && atomic_load_explicit(&rtc->dtls_connected, memory_order_acquire)) {
             if (rtc->dtls) {
@@ -645,6 +643,8 @@ static void *io_thread_main(void *arg)
                 tailrtc_sctp_tick(rtc->sctp, now);
             }
         }
+
+        tx_backpressure = tailrtc_drain_tx_slab(rtc);
 
         uint64_t stun_interval = (atomic_load_explicit(&rtc->ice_connected, memory_order_relaxed) &&
                                   !rtc->has_pending_remote_addr) ? 5000ULL : 50ULL;

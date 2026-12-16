@@ -295,7 +295,7 @@ void TransferPacer::sessionEnded() {
     if (activeSessions_ > 0) --activeSessions_;
     if (activeSessions_ == 0) {
         capBytesPerSec_.store(0, std::memory_order_release);
-        nextAllowedNs_ = 0;
+        clock_ = {};
     }
 }
 
@@ -303,16 +303,9 @@ void TransferPacer::noteCongestion() {
     const uint64_t now = monotonicNowNs();
     std::lock_guard lock(mutex_);
     if (activeSessions_ <= 0) return;
-    lastCongestionNs_ = now;
-    uint64_t cap = capBytesPerSec_.load(std::memory_order_relaxed);
-    if (cap == 0) {
-        capBytesPerSec_.store(initialYieldCapBytesPerSec, std::memory_order_release);
-        lastAdjustNs_ = now;
-    } else if (now >= lastAdjustNs_ && (now - lastAdjustNs_) >= decreaseCooldownNs) {
-        cap = std::max(minYieldCapBytesPerSec, cap / 2);
-        capBytesPerSec_.store(cap, std::memory_order_release);
-        lastAdjustNs_ = now;
-    }
+    const uint64_t cap = capBytesPerSec_.load(std::memory_order_relaxed);
+    const uint64_t next = tr_pacer_congest(&clock_, cap, now);
+    if (next != cap) capBytesPerSec_.store(next, std::memory_order_release);
 }
 
 uint64_t TransferPacer::reserveDeadlineNs(size_t bytes) {
@@ -321,42 +314,11 @@ uint64_t TransferPacer::reserveDeadlineNs(size_t bytes) {
     }
     const uint64_t now = monotonicNowNs();
     std::lock_guard lock(mutex_);
-    uint64_t cap = capBytesPerSec_.load(std::memory_order_relaxed);
-    if (cap == 0) return 0;
-    const uint64_t recoveryStart = lastCongestionNs_ + recoveryDelayNs;
-    if (now >= recoveryStart) {
-        const uint64_t base = std::max(lastAdjustNs_, recoveryStart - recoveryStepIntervalNs);
-        if (now >= base) {
-            const uint64_t steps = (now - base) / recoveryStepIntervalNs;
-            if (steps > 0) {
-                for (uint64_t i = 0; i < steps; ++i) {
-                    cap += cap / 2ull;
-                    if (cap >= maxYieldCapBytesPerSec) {
-                        capBytesPerSec_.store(0, std::memory_order_release);
-                        nextAllowedNs_ = 0;
-                        return 0;
-                    }
-                }
-                capBytesPerSec_.store(cap, std::memory_order_release);
-                lastAdjustNs_ = base + steps * recoveryStepIntervalNs;
-            }
-        }
-    }
-    const uint64_t slotNs = (bytes > (UINT64_MAX / 1'000'000'000ull))
-        ? maxSingleWaitNs
-        : (static_cast<uint64_t>(bytes) * 1'000'000'000ull) / cap;
-    const uint64_t floorNs = now > maxBurstNs ? (now - maxBurstNs) : 0;
-    const uint64_t base = std::max(floorNs, nextAllowedNs_);
-    const uint64_t next = base + slotNs;
-    nextAllowedNs_ = next;
-    return next > now ? next : 0ull;
-}
-
-uint64_t TransferPacer::reserveDelayNs(size_t bytes) {
-    const uint64_t target = reserveDeadlineNs(bytes);
-    if (target == 0) return 0;
-    const uint64_t now = monotonicNowNs();
-    return target > now ? (target - now) : 0ull;
+    const uint64_t cap = capBytesPerSec_.load(std::memory_order_relaxed);
+    uint64_t next = cap;
+    const uint64_t deadline = tr_pacer_reserve(&clock_, &next, now, bytes);
+    if (next != cap) capBytesPerSec_.store(next, std::memory_order_release);
+    return deadline;
 }
 
 void TransferPacer::pace(size_t bytes, const std::atomic<bool>* abort) {
@@ -364,7 +326,7 @@ void TransferPacer::pace(size_t bytes, const std::atomic<bool>* abort) {
     if (target == 0) {
         return;
     }
-    const uint64_t sliceNs = abort ? 50'000'000ull : maxSingleWaitNs;
+    const uint64_t sliceNs = abort ? TR_PACER_ABORT_SLICE_NS : TR_PACER_MAX_WAIT_NS;
     for (;;) {
         if (abort && abort->load(std::memory_order_relaxed)) {
             return;
@@ -374,7 +336,7 @@ void TransferPacer::pace(size_t bytes, const std::atomic<bool>* abort) {
             return;
         }
         const uint64_t waitNs = std::min(sliceNs, target - now);
-        if (waitNs < 1'000'000ull) {
+        if (waitNs < TR_PACER_MIN_WAIT_NS) {
             return;
         }
         Sleep(static_cast<DWORD>(waitNs / 1'000'000ull));

@@ -1,4 +1,4 @@
-#include "../host/CapturePolicy.h"
+#include "../host/media/CapturePolicy.h"
 
 #include <cmath>
 #include <cstdio>
@@ -130,8 +130,80 @@ static void testBgraToNv12OddDimensionsAndSubsampling() {
     for (uint8_t v : guard) CHECK(v == 0x5A);
 }
 
+static void testDesktopSwitchPolicy() {
+    CHECK(desktopRespawnBackoffMs(1) == 0);
+    CHECK(desktopRespawnBackoffMs(2) == 0);
+    CHECK(desktopRespawnBackoffMs(3) == 50);
+    CHECK(desktopRespawnBackoffMs(5) == 50);
+    CHECK(desktopRespawnBackoffMs(6) == 150);
+
+    CHECK(!shouldRetryFreshThreadDesktopAttach(0u));
+    CHECK(!shouldRetryFreshThreadDesktopAttach(5u));
+    CHECK(!shouldRetryFreshThreadDesktopAttach(170u));
+    CHECK(shouldRetryFreshThreadDesktopAttach(1u));
+    CHECK(shouldRetryFreshThreadDesktopAttach(2u));
+    CHECK(shouldRetryFreshThreadDesktopAttach(31u));
+}
+
+static void testSoftwareBridgeRecoveryPolicy() {
+    CHECK(!shouldProbeSoftwareBridgeRecovery(false, true, false, true, 5000, 2000));
+    CHECK(!shouldProbeSoftwareBridgeRecovery(true, false, false, true, 5000, 2000));
+    CHECK(!shouldProbeSoftwareBridgeRecovery(true, true, true, true, 5000, 2000));
+    CHECK(!shouldProbeSoftwareBridgeRecovery(true, true, false, false, 5000, 2000));
+    CHECK(!shouldProbeSoftwareBridgeRecovery(true, true, false, true, 5000, 0));
+    CHECK(!shouldProbeSoftwareBridgeRecovery(true, true, false, true, 1999, 2000));
+    CHECK(shouldProbeSoftwareBridgeRecovery(true, true, false, true, 2000, 2000));
+    CHECK(shouldProbeSoftwareBridgeRecovery(true, true, false, true, 5000, 2000));
+
+    SoftwareBridgeRecoveryState state{};
+    CHECK(softwareBridgeProbeIntervalMs(state) == kSoftwareBridgeProbeMs);
+    CHECK(softwareBridgeSuppressedPid(state) == 0u);
+
+    beginSoftwareBridgeRecovery(state, 100u);
+    CHECK(state.probedPid == 100u);
+    resetSoftwareBridgeRecovery(state);
+    CHECK(state.probedPid == 0u);
+    CHECK(softwareBridgeProbeIntervalMs(state) == kSoftwareBridgeProbeMs);
+    CHECK(softwareBridgeSuppressedPid(state) == 0u);
+
+    beginSoftwareBridgeRecovery(state, 100u);
+    recordSoftwareBridgeRecoveryFailure(state);
+    CHECK(state.probedPid == 0u);
+    CHECK(state.consecutiveFailures == 1);
+    CHECK(state.lastFailedPid == 100u);
+    CHECK(softwareBridgeProbeIntervalMs(state) == 5000u);
+    CHECK(softwareBridgeSuppressedPid(state) == 0u);
+
+    // Calling recordFailure when not pending is a no-op.
+    recordSoftwareBridgeRecoveryFailure(state);
+    CHECK(state.consecutiveFailures == 1);
+
+    beginSoftwareBridgeRecovery(state, 100u);
+    recordSoftwareBridgeRecoveryFailure(state);
+    CHECK(state.consecutiveFailures == 2);
+    CHECK(softwareBridgeProbeIntervalMs(state) == 15000u);
+    CHECK(softwareBridgeSuppressedPid(state) == 100u);
+
+    // A different tray PID gets a fresh retry budget.
+    beginSoftwareBridgeRecovery(state, 200u);
+    recordSoftwareBridgeRecoveryFailure(state);
+    CHECK(state.consecutiveFailures == 1);
+    CHECK(state.lastFailedPid == 200u);
+    CHECK(softwareBridgeProbeIntervalMs(state) == 5000u);
+    CHECK(softwareBridgeSuppressedPid(state) == 0u);
+
+    // Non-bridge recreate / display switch resets completely.
+    resetSoftwareBridgeRecovery(state);
+    CHECK(state.consecutiveFailures == 0);
+    CHECK(state.lastFailedPid == 0u);
+    CHECK(softwareBridgeProbeIntervalMs(state) == kSoftwareBridgeProbeMs);
+    CHECK(softwareBridgeSuppressedPid(state) == 0u);
+}
+
 int main() {
     testSoftwareFallbackPolicy();
+    testSoftwareBridgeRecoveryPolicy();
+    testDesktopSwitchPolicy();
     testBgraToNv12Bt709Colors();
     testBgraToNv12OddDimensionsAndSubsampling();
     std::printf("PASS test_software_fallback (%d checks)\n", g_checks);

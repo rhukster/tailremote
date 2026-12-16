@@ -5,12 +5,10 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
-# Reuse shared pure-C11 TailRTC with minimal server-only Mbed TLS 3.6.4
+# Reuse shared pure-C11 TailRTC with system OpenSSL 3
 set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(TAILRTC_CRYPTO_BACKEND "openssl" CACHE STRING "" FORCE)
 set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
-if(NOT DEFINED MBEDTLS_INCLUDE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/.deps/mbedtls-min/include")
-  set(MBEDTLS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/.deps/mbedtls-min/include" CACHE PATH "" FORCE)
-endif()
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINARY_DIR}/tailrtc")
 
 find_package(PkgConfig REQUIRED)
@@ -52,11 +50,13 @@ tr_add_wayland_protocol("${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-
 tr_add_wayland_protocol("${WAYLAND_PROTOCOLS_DIR}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml" "idle-inhibit-unstable-v1")
 tr_add_wayland_protocol("${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml" "xdg-shell")
 
+set(TR_SHARED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shared")
+
 add_library(tailopus STATIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/../windows/host/TailOpus.c"
+  "${TR_SHARED_DIR}/TailOpus.c"
 )
 target_include_directories(tailopus PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/../windows/host"
+  "${TR_SHARED_DIR}"
 )
 target_compile_options(tailopus PRIVATE
   $<$<CONFIG:Release>:-Os>
@@ -67,10 +67,13 @@ target_compile_options(tailopus PRIVATE
 )
 
 add_library(tailhttp STATIC
-  src/tailhttp.c
+  src/tailhttp/tailhttp.c
+  src/tailhttp/tailhttp_request.c
+  src/tailhttp/tailhttp_response.c
 )
-target_include_directories(tailhttp PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+target_include_directories(tailhttp
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  PRIVATE "${TR_SHARED_DIR}"
 )
 target_compile_definitions(tailhttp PRIVATE _GNU_SOURCE)
 target_compile_options(tailhttp PRIVATE
@@ -84,24 +87,62 @@ target_link_options(tailhttp INTERFACE
 )
 target_link_libraries(tailhttp PRIVATE pthread)
 
+set(TR_WOL_SOURCES
+  src/wol/tr_wol.c
+  src/wol/tr_wol_cache.c
+  src/wol/tr_wol_relay.c
+)
+
 set(TR_LINUX_SOURCES
   src/tr_json.c
+  src/tr_proc.c
+  src/tr_settings.c
   src/tr_tailscale.c
-  src/tr_transfer.c
-  src/tr_wol.c
-  src/tr_host.c
-  src/tr_capture_hypr.c
-  src/tr_encoder_nvenc.c
-  src/tr_encoder_vaapi.c
-  src/tr_encoder.c
+  src/transfer/tr_transfer.c
+  src/transfer/tr_transfer_clipboard.c
+  ${TR_WOL_SOURCES}
+  src/host/tr_host.c
+  src/host/tr_host_http.c
+  src/host/tr_host_status.c
+  src/host/tr_host_media.c
+  src/host/tr_host_offer.c
+  src/host/tr_host_sessions.c
+  src/host/tr_host_transfer.c
+  src/host/tr_update.c
+  src/capture/tr_capture_hypr.c
+  src/capture/tr_capture_displays.c
+  src/capture/tr_capture_wayland.c
+  src/encoder/tr_encoder_nvenc.c
+  src/encoder/tr_encoder_nvenc_probe.c
+  src/encoder/tr_encoder_vaapi.c
+  src/encoder/tr_vaapi_device.c
+  src/encoder/tr_vaapi_upload.c
+  src/encoder/tr_vaapi_bitstream.c
+  src/encoder/tr_vaapi_buffers.c
+  src/encoder/tr_encoder.c
   src/tr_input_wayland.c
+  src/tr_input_keyboard.c
+  src/input/tr_input_xkb.c
+  src/input/tr_input_hypr.c
   src/tr_clipboard_wayland.c
   src/tr_wayland_dnd.c
+  src/tr_wayland_dnd_protocol.c
   src/tr_drop_target_hypr.c
+  src/tr_drop_target_geometry.c
   src/tr_audio_pipewire.c
   src/tr_omarchy.c
-  src/tr_panel_wayland.c
-  "${CMAKE_CURRENT_SOURCE_DIR}/../windows/panel/MiniQr.c"
+  src/panel/tr_panel_state.c
+  src/panel/tr_panel_peers.c
+  src/panel/tr_panel_runtime.c
+  src/panel/tr_panel_layout.c
+  src/panel/tr_panel_draw.c
+  src/panel/tr_panel_render.c
+  src/panel/tr_panel_actions.c
+  src/panel/tr_panel_browser.c
+  src/panel/tr_panel_peer_actions.c
+  src/panel/tr_panel_events.c
+  src/panel/tr_panel_wayland.c
+  "${TR_SHARED_DIR}/MiniQr.c"
   src/main.c
   ${TR_WL_GENERATED_SRCS}
   ${TR_WL_GENERATED_HDRS}
@@ -111,7 +152,7 @@ add_executable(tailremote ${TR_LINUX_SOURCES})
 target_include_directories(tailremote PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../windows/panel"
+  "${TR_SHARED_DIR}"
   "${CMAKE_CURRENT_BINARY_DIR}"
 )
 if(NOT DEFINED TAILREMOTE_VERSION)
@@ -150,9 +191,85 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(test_transfer_pacer tests/test_transfer_pacer.c)
+  add_test(NAME test_transfer_pacer COMMAND test_transfer_pacer)
+
+  add_executable(test_capture_fit tests/test_capture_fit.c)
+  target_compile_definitions(test_capture_fit PRIVATE _GNU_SOURCE)
+  target_compile_options(test_capture_fit PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_capture_fit COMMAND test_capture_fit)
+
+  add_executable(test_input_keymap tests/test_input_keymap.c)
+  target_include_directories(test_input_keymap PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  )
+  target_compile_options(test_input_keymap PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_input_keymap COMMAND test_input_keymap)
+
+  add_executable(test_input_xkb
+    tests/test_input_xkb.c
+    src/input/tr_input_xkb.c
+    src/input/tr_input_hypr.c
+    src/tr_json.c
+  )
+  target_include_directories(test_input_xkb PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_input_xkb PRIVATE _GNU_SOURCE)
+  target_compile_options(test_input_xkb PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_input_xkb PRIVATE dl)
+  add_test(NAME test_input_xkb COMMAND test_input_xkb)
+
+  add_executable(test_proc
+    tests/test_proc.c
+    src/tr_proc.c
+  )
+  target_include_directories(test_proc PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  )
+  target_compile_definitions(test_proc PRIVATE _GNU_SOURCE)
+  target_compile_options(test_proc PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_proc COMMAND test_proc)
+
+  add_executable(test_update_check
+    tests/test_update_check.c
+    src/host/tr_update.c
+    src/panel/tr_panel_layout.c
+    src/tr_json.c
+    src/tr_proc.c
+  )
+  target_include_directories(test_update_check PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+  )
+  target_compile_definitions(test_update_check PRIVATE _GNU_SOURCE)
+  target_compile_options(test_update_check PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_update_check PRIVATE pthread m)
+  add_test(NAME test_update_check COMMAND test_update_check)
+
+  add_executable(test_panel_browser
+    tests/test_panel_browser.c
+    src/panel/tr_panel_browser.c
+  )
+  target_include_directories(test_panel_browser PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_panel_browser PRIVATE _GNU_SOURCE)
+  target_compile_options(test_panel_browser PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_panel_browser COMMAND test_panel_browser)
+
   add_executable(test_wol
     tests/test_wol.c
-    src/tr_wol.c
+    ${TR_WOL_SOURCES}
+    src/tr_settings.c
     src/tr_json.c
   )
   target_include_directories(test_wol PRIVATE
@@ -164,6 +281,7 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
+  target_link_libraries(test_wol PRIVATE dl)
   add_test(NAME test_wol COMMAND test_wol)
 
   add_executable(tailhttp_test_host
@@ -182,6 +300,25 @@ if(BUILD_TESTING)
     tailhttp
     pthread
   )
+
+  add_executable(test_tailhttp_guards
+    tests/test_tailhttp_guards.c
+    src/tr_json.c
+  )
+  target_include_directories(test_tailhttp_guards PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+  )
+  target_compile_definitions(test_tailhttp_guards PRIVATE _GNU_SOURCE)
+  target_compile_options(test_tailhttp_guards PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_tailhttp_guards PRIVATE
+    tailhttp
+    pthread
+  )
+  add_test(NAME test_tailhttp_guards COMMAND test_tailhttp_guards)
 
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

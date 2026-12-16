@@ -1,6 +1,5 @@
 #include "tailrtc_internal.h"
 
-#include <mbedtls/md.h>
 #include <string.h>
 
 #define STUN_MAGIC_COOKIE 0x2112A442u
@@ -90,20 +89,12 @@ tailrtc_pkt_kind_t tailrtc_demux_packet(const uint8_t *buf, size_t len)
 
 static int hmac_sha1(const char *key, const uint8_t *data, size_t len, uint8_t out[20])
 {
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
-    if (!md) {
-        return -1;
-    }
-    return mbedtls_md_hmac(md, (const unsigned char *)key, strlen(key), data, len, out);
+    return tailrtc_hmac_sha1((const uint8_t *)key, strlen(key), data, len, out);
 }
 
 static int hmac_sha256(const char *key, const uint8_t *data, size_t len, uint8_t out[32])
 {
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!md) {
-        return -1;
-    }
-    return mbedtls_md_hmac(md, (const unsigned char *)key, strlen(key), data, len, out);
+    return tailrtc_hmac_sha256((const uint8_t *)key, strlen(key), data, len, out);
 }
 
 static int ct_memeq(const uint8_t *a, const uint8_t *b, size_t n)

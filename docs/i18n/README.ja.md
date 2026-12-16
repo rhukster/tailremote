@@ -8,6 +8,8 @@
 
 **0.5 MB ネイティブリモートデスクトップ（macOS · Windows · Omarchy）、超低遅延・滑らか、Tailscale ベース。**
 
+[主要9製品ベンチマーク1位 →](https://tailremote.com/blog/fastest-remote-desktop-benchmark) &nbsp;·&nbsp; [Mac ベンチマーク →](https://tailremote.com/blog/best-remote-desktop-for-mac-benchmark)
+
 **[ウェブサイト](https://tailremote.com/ja)** &nbsp;·&nbsp; **[ドキュメント](https://tailremote.com/ja/docs)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[サポート](https://buymeacoffee.com/lewisorton)**
 
 <sub>
@@ -52,8 +54,8 @@ https://tailremote.com/SKILL.md を読んで、このマシンに TailRemote を
 
 | プラットフォーム | 要件 | 直接ダウンロード |
 | :--- | :--- | :--- |
-| **macOS** | macOS 13.0+ (Apple Silicon) | [TailRemote-arm64.dmg](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-arm64.dmg) (0.50 MB) · [R2 ミラー](https://dl.tailremote.com/releases/latest/TailRemote-arm64.dmg) |
-| **Windows** | Windows 10 / 11 (x64) | [TailRemote-windows-x64-setup.exe](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-windows-x64-setup.exe) (0.47 MB) · [ポータブル .zip](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-windows-x64.zip) · [R2 ミラー](https://dl.tailremote.com/releases/latest/TailRemote-windows-x64-setup.exe) |
+| **macOS** | macOS 13.0+ (Apple Silicon) | [TailRemote-arm64.dmg](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-arm64.dmg) (0.52 MB) · [R2 ミラー](https://dl.tailremote.com/releases/latest/TailRemote-arm64.dmg) |
+| **Windows** | Windows 10 / 11 (x64) | [TailRemote-windows-x64-setup.exe](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-windows-x64-setup.exe) (0.49 MB) · [ポータブル .zip](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-windows-x64.zip) · [R2 ミラー](https://dl.tailremote.com/releases/latest/TailRemote-windows-x64-setup.exe) |
 | **Omarchy** | Arch Linux · Hyprland (x86_64) | [Arch `.pkg.tar.zst`](https://github.com/LewisOrton/tailremote/releases/latest) (~293 KB) · `pacman -U tailremote-*.pkg.tar.zst` |
 
 1. **ホストを導入** - macOS では **TailRemote.app** を `/Applications` にドラッグして**画面収録**と**アクセシビリティ**を許可します。Windows では単一ファイルインストーラを実行します（詳細は [windows/README.md](../../windows/README.md)）。Omarchy（Arch Linux · Hyprland）では `sudo pacman -U tailremote-*.pkg.tar.zst` で `.pkg.tar.zst` パッケージをインストールし、`systemctl --user enable --now tailremote-host.service` でユーザーサービスを有効化します。
@@ -69,7 +71,7 @@ https://tailremote.com/SKILL.md を読んで、このマシンに TailRemote を
 | | **TailRemote** | TeamViewer / AnyDesk | RustDesk | Parsec | Moonlight + Sunshine |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **ブラウザ操作（クライアント不要）** | **対応（任意ブラウザ）** | Web（アカウント / クラウド必須） | Web（Pro / プレビュー） | 非対応 | 非対応 |
-| **ホスト容量** | **0.50 MB** macOS / **0.47 MB** Win / **~293 KB** Omarchy | ~100-200 MB+ | ~20-40 MB | ~25-70 MB | ~40-100+ MB |
+| **ホスト容量** | **0.52 MB** macOS / **0.49 MB** Win / **~293 KB** Omarchy | ~100-200 MB+ | ~20-40 MB | ~25-70 MB | ~40-100+ MB |
 | **ベンダー中継・課金壁なし** | **対応**（AGPL-3.0 / Tailscale・LAN） | 非対応（商用制限・有料） | 自前構築または中継 | アカウント / Warp 有料 | **対応**（LAN / VPN） |
 | **最大 120fps ハードウェア HEVC** | **対応** | 非対応（オフィス向け） | 一部対応 | **対応** | **対応** |
 | **仮想ディスプレイ + 解像度一致** | **対応**（ネイティブ / 1クリック VDD） | 制限あり / 有料 | 手動設定 | 有料（Warp） | 手動設定 |
@@ -99,8 +101,8 @@ https://tailremote.com/SKILL.md を読んで、このマシンに TailRemote を
 
 <br />
 
-- **独自の純 C WebRTC エンジン（`TailRTC`）** - 巨大な Google `libwebrtc` を小型の C11 スタック（[`tailrtc/`](../../tailrtc/README.md)）で置き換え、ハードウェア HEVC/H.264（`VideoToolbox`、NVENC、AMF、QuickSync、VA-API）、Opus 音声（macOS は Apple `AudioToolbox`、Windows・Linux は内蔵 `TailOpus`）、輻輳制御、データチャネルをサポート。署名済み macOS `.dmg` を **`0.50 MB`** に抑えます。
-- **フレームワーク非依存のネイティブホスト** - OS API に直接記述：macOS は純 AppKit + `Network.framework`、Windows は純 Win32/Direct2D + Winsock2（`0.47 MB` インストーラ）、Omarchy（`Arch Linux · Hyprland`、`~293 KB` `.pkg.tar.zst` パッケージ）は純 C11 ネイティブ Wayland Hub UI、PipeWire 音声、Wayland 入力・クリップボード、自動ディスプレイ復帰＆スリープ抑止、Wake-on-LAN を実装。WebView・FFmpeg・外部 DLL は一切不要です。
+- **独自の純 C WebRTC エンジン（`TailRTC`）** - 巨大な Google `libwebrtc` を小型の C11 スタック（[`tailrtc/`](../../tailrtc/README.md)）で置き換え、ハードウェア HEVC/H.264（`VideoToolbox`、NVENC、AMF、QuickSync、VA-API）、Opus 音声（macOS は Apple `AudioToolbox`、Windows・Linux は内蔵 `TailOpus`）、輻輳制御、データチャネルをサポート。署名済み macOS `.dmg` を **`0.52 MB`** に抑えます。
+- **フレームワーク非依存のネイティブホスト** - OS API に直接記述：macOS は純 AppKit + `Network.framework`、Windows は純 Win32/Direct2D + Winsock2（`0.49 MB` インストーラ）、Omarchy（`Arch Linux · Hyprland`、`~293 KB` `.pkg.tar.zst` パッケージ）は純 C11 ネイティブ Wayland Hub UI、PipeWire 音声、Wayland 入力・クリップボード、自動ディスプレイ復帰＆スリープ抑止、Wake-on-LAN を実装。WebView・FFmpeg・外部 DLL は一切不要です。
 - **デスクトップとタッチの両方に最適化** - macOS・Windows ではフレームレスな独立アプリウィンドウ、Omarchy ではネイティブ Wayland Hub UI で動作。スマートフォン・タブレットでは滑らかなローカルカーソル、片手でホールド＆スライドドラッグできるフローティングタッチ操作、OS 連動修飾キー（`⌘ ⌃ ⌥ ⇧` / `Ctrl Win Alt`）、**`Maxxing`** / **`Data Saver`** ストリームモード、3 ゾーンのドラッグ＆ドロップ転送（**ダウンロード**、**デスクトップ**、**クリップボード**）を提供します。
 - **仮想ディスプレイとリモートロック解除** - ヘッドレス Mac でネイティブ HiDPI Retina 仮想ディスプレイを生成し、Windows では SHA-256 検証付きでオープンソース VDD を 1 クリック導入、Omarchy では Hyprland ヘッドレス仮想ディスプレイ（`--headless`）に対応。ロック画面・UAC 入力はローカル専用の極小 `SMAppService` LaunchDaemon / Windows サービスで安全に処理します。
 

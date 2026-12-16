@@ -1,4 +1,4 @@
-#include "DropTargetProbe.h"
+#include "transfer/DropTargetProbe.h"
 #include "HostInternal.h"
 #include "Service.h"
 #include "WinFs.h"
@@ -186,8 +186,24 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
         if (!offer["sdp"].isString()) return failOffer("Missing sdp");
         std::string codec = offer.str("codec");
         std::string preferred = offer.str("preferredCodec");
+        int hevcLevel = 0;
+        if (offer["hevcLevel"].isInt()) {
+            const int lvl = static_cast<int>(offer["hevcLevel"].i64());
+            if (isValidHevcLevel(lvl)) hevcLevel = lvl;
+        }
+        int maxWidth = 0;
+        int maxHeight = 0;
+        if (offer["maxWidth"].isInt() && offer["maxHeight"].isInt()) {
+            const int64_t mw = offer["maxWidth"].i64();
+            const int64_t mh = offer["maxHeight"].i64();
+            if (mw >= 320 && mh >= 320 && mw <= 16384 && mh <= 16384) {
+                maxWidth = static_cast<int>(mw);
+                maxHeight = static_cast<int>(mh);
+            }
+        }
         std::string sdp, ansErr;
-        if (!session->answer(offer.str("sdp"), ip, offer.boolean("audio",false), sdp, ansErr, codec, preferred, isDirect)) {
+        if (!session->answer(offer.str("sdp"), ip, offer.boolean("audio",false), sdp, ansErr,
+                             codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight)) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
         if (isDirect) {

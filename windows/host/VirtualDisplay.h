@@ -1,10 +1,13 @@
 #pragma once
+#include "media/VirtualDisplayPolicy.h"
 #include <windows.h>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace tv::vdd {
+
+using policy::DriverState;
 
 struct DriverSpec {
     std::string version;
@@ -22,7 +25,10 @@ struct InstallResult {
 // optionally overridden by https://updates.tailremote.com/latest.json drivers section.
 DriverSpec resolveDriverSpec();
 
-// Returns true if the Virtual Display Driver (Root\MttVDD) device is installed.
+// Queries the Virtual Display Driver (Root\MttVDD) device state.
+DriverState queryDriverState();
+
+// Returns true if the Virtual Display Driver (Root\MttVDD) device is installed (enabled or disabled).
 bool isDriverInstalled();
 
 // Returns true if the given GDI display device name (e.g. L"\\\\.\\DISPLAY2") belongs to MttVDD.
@@ -32,7 +38,7 @@ bool isVirtualOutput(const std::wstring& deviceName);
 bool sendPipeCommand(const std::wstring& command, std::string* response = nullptr);
 
 // Writes C:\VirtualDisplayDriver\vdd_settings.xml with the requested monitor count and custom resolution.
-bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::string& error);
+bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::string& error, int preferredHz = 0);
 
 // Ensures virtual display exists at the requested dimensions (applying hiDPI 2x pixel dimensions when requested).
 // Requires driver to be installed first.

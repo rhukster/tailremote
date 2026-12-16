@@ -399,24 +399,38 @@ void drawRotateIcon(float cx, float cy, COLORREF color) {
     auto br = makeBrush(color);
     auto st = roundStroke();
     float sw = std::max(1.35f, pxf(1.5f));
-    float rad = pxf(5.4f);
-    constexpr int kSegs = 20;
-    const float startDeg = -55.0f;
-    const float spanDeg = 290.0f;
-    D2D1_POINT_2F prev{};
-    for (int i = 0; i <= kSegs; ++i) {
-        float ang = (startDeg + spanDeg * (float(i) / float(kSegs))) * 3.14159265f / 180.0f;
-        D2D1_POINT_2F pt{cx + std::cos(ang) * rad, cy + std::sin(ang) * rad};
-        if (i > 0)
-            theme.drawingTarget()->DrawLine(prev, pt, br.Get(), sw, st.Get());
-        prev = pt;
+    float rad = pxf(5.2f);
+    constexpr float kDegToRad = 3.14159265f / 180.0f;
+    const float startAng = 40.0f * kDegToRad;
+    const float endAng = -40.0f * kDegToRad;
+    const D2D1_POINT_2F startPt = D2D1::Point2F(cx + std::cos(startAng) * rad, cy + std::sin(startAng) * rad);
+    const D2D1_POINT_2F endPt = D2D1::Point2F(cx + std::cos(endAng) * rad, cy + std::sin(endAng) * rad);
+    const float head = pxf(2.7f);
+    const float wing1Ang = -175.0f * kDegToRad;
+    const float wing2Ang = -85.0f * kDegToRad;
+    const D2D1_POINT_2F wing1 = D2D1::Point2F(endPt.x + std::cos(wing1Ang) * head, endPt.y + std::sin(wing1Ang) * head);
+    const D2D1_POINT_2F wing2 = D2D1::Point2F(endPt.x + std::cos(wing2Ang) * head, endPt.y + std::sin(wing2Ang) * head);
+
+    if (theme.d2dFactory) {
+        ComPtr<ID2D1PathGeometry> geom;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(theme.d2dFactory->CreatePathGeometry(&geom)) && SUCCEEDED(geom->Open(&sink))) {
+            sink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(endPt, D2D1::SizeF(rad, rad), 0.0f,
+                                          D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->BeginFigure(wing1, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(endPt);
+            sink->AddLine(wing2);
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            if (SUCCEEDED(sink->Close())) {
+                theme.drawingTarget()->DrawGeometry(geom.Get(), br.Get(), sw, st.Get());
+                return;
+            }
+        }
     }
-    float endAng = startDeg * 3.14159265f / 180.0f;
-    float ax = cx + std::cos(endAng) * rad;
-    float ay = cy + std::sin(endAng) * rad;
-    float head = pxf(3.1f);
-    theme.drawingTarget()->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(ax - head, ay - head * 0.15f), br.Get(), sw, st.Get());
-    theme.drawingTarget()->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(ax + head * 0.25f, ay - head), br.Get(), sw, st.Get());
+    theme.drawingTarget()->DrawLine(wing1, endPt, br.Get(), sw, st.Get());
+    theme.drawingTarget()->DrawLine(endPt, wing2, br.Get(), sw, st.Get());
 }
 
 void drawUpdateArrowCircle(float cx, float cy, float r, COLORREF circleColor, COLORREF arrowColor) {

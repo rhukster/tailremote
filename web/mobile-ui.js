@@ -17,12 +17,28 @@ export function installMobileUI({
   getPrefs,
   save,
   closePanel,
+  restoreStageFocus,
 }) {
   const mouseDock = $('mouseDock');
   const dockKeyboard = $('dockKeyboard');
   const mouseButton = $('mouseButton');
   const keyBar = $('keyBar');
   const softKeyboard = $('softKeyboard');
+
+  function setClass(node, name, on) {
+    if (!node?.classList) return;
+    if (on) node.classList.add(name);
+    else node.classList.remove(name);
+  }
+
+  function setDockHidden(node, hidden) {
+    if (!node) return;
+    setClass(node, 'dock-hidden', hidden);
+    node.setAttribute?.('aria-hidden', String(hidden));
+    if ('inert' in node) node.inert = hidden;
+  }
+
+  let draggingCount = 0;
 
   function refreshTouchMode() {
     if (!touchViewer) {
@@ -34,8 +50,18 @@ export function installMobileUI({
     if (!prefs) return;
     const mouseOn = prefs.touch !== 'direct';
     const kbOpen = !keyBar.hidden;
-    mouseDock.hidden = !mouseOn || kbOpen;
-    if (dockKeyboard) dockKeyboard.hidden = !mouseOn || kbOpen;
+    if (draggingCount === 0) {
+      mouseDock.style.transition = '';
+      mouseDock.style.transform = '';
+    }
+    setDockHidden(mouseDock, !mouseOn || kbOpen);
+    mouseDock.hidden = false;
+    if (dockKeyboard) {
+      setClass(dockKeyboard, 'dock-solo', !mouseOn);
+      setDockHidden(dockKeyboard, kbOpen);
+      dockKeyboard.setAttribute('aria-pressed', String(kbOpen));
+      dockKeyboard.hidden = false;
+    }
     mouseButton.setAttribute('aria-pressed', String(mouseOn));
     if (mouseOn) input.showCursor();
     else input.syncCursor();
@@ -47,9 +73,9 @@ export function installMobileUI({
     prefs.touch = prefs.touch === 'direct' ? 'trackpad' : 'direct';
     save();
     refreshTouchMode();
+    restoreStageFocus?.(mouseButton);
   };
 
-  let draggingCount = 0;
   for (const btn of mouseDock.querySelectorAll('[data-mouse-btn]')) {
     const code = Number(btn.dataset.mouseBtn);
     let activeDrag = null;
@@ -61,8 +87,6 @@ export function installMobileUI({
         draggingCount = Math.max(0, draggingCount - 1);
         if (draggingCount === 0) {
           mouseDock.classList.remove('dragging');
-          mouseDock.style.setProperty('--dock-tx', '0px');
-          mouseDock.style.setProperty('--dock-ty', '0px');
           mouseDock.style.transition = 'transform 0.28s cubic-bezier(0.22, 1, 0.36, 1)';
           mouseDock.style.transform = '';
         }
@@ -104,8 +128,6 @@ export function installMobileUI({
       }
       const tx = (14 * Math.tanh(ox / 60)).toFixed(2);
       const ty = ((oy < 0 ? 6 : 2) * Math.tanh(oy / 50)).toFixed(2);
-      mouseDock.style.setProperty('--dock-tx', tx + 'px');
-      mouseDock.style.setProperty('--dock-ty', ty + 'px');
       mouseDock.style.transition = 'none';
       mouseDock.style.transform = `translate3d(calc(-50% + ${tx}px), ${ty}px, 0) scale(var(--dock-scale, 1))`;
       const dx = e.clientX - activeDrag.lastX;
@@ -197,16 +219,77 @@ export function installMobileUI({
     mouseWheel.addEventListener('lostpointercapture', (e) => endWheel(e, false));
   }
 
+  const unobstructedHeightByWidth = new Map();
+  let hadVisibleKeyboard = false;
+  let fullViewportHeight = window.visualViewport?.height || window.innerHeight || 0;
+  if (window.innerWidth > 0 && fullViewportHeight > 0) {
+    unobstructedHeightByWidth.set(window.innerWidth, fullViewportHeight);
+  }
+  let kbOpenWidth = 0;
+  let kbBaselineHeight = 0;
+
+  function dismissStaleSoftKeyboard() {
+    hadVisibleKeyboard = false;
+    input.closeSoftKeyboard();
+    if (!keyBar.hidden) {
+      keyBar.hidden = true;
+      zoom?.setKeyboardInset?.(0);
+      refreshTouchMode();
+    }
+  }
+
   function syncKeyBarPosition() {
     if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
     const vv = window.visualViewport;
+    const currentWidth = window.innerWidth || 0;
+    const currentHeight = vv ? vv.height : (window.innerHeight || 0);
     const kbOffset = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
     keyBar.style.setProperty('--kb-offset', kbOffset + 'px');
-    const inset = keyBar.hidden ? 0 : kbOffset + (keyBar.offsetHeight || 44);
-    zoom?.setKeyboardInset?.(inset, input.getAnchorClientY?.());
+    if (keyBar.hidden) {
+      fullViewportHeight = currentHeight;
+      if (currentWidth > 0 && currentHeight > 0) {
+        unobstructedHeightByWidth.set(currentWidth, currentHeight);
+      }
+    } else {
+      if (currentWidth !== kbOpenWidth) {
+        const prevWidth = kbOpenWidth;
+        const prevBaseline = kbBaselineHeight;
+        kbOpenWidth = currentWidth;
+        const known = unobstructedHeightByWidth.get(currentWidth);
+        if (known != null) {
+          kbBaselineHeight = known;
+        } else {
+          const sw = window.screen?.width || 0;
+          const sh = window.screen?.height || 0;
+          const prevScreenH = prevWidth > 0 && sw > 0 && sh > 0
+            ? (Math.abs(prevWidth - sw) <= Math.abs(prevWidth - sh) ? sh : sw)
+            : 0;
+          const chromeInset = prevScreenH > prevBaseline && prevBaseline > 0
+            ? Math.min(120, prevScreenH - prevBaseline)
+            : 0;
+          kbBaselineHeight = Math.max(currentHeight, prevWidth - chromeInset);
+        }
+      }
+      const layoutShrink = Math.max(0, kbBaselineHeight - currentHeight);
+      const effectiveKbHeight = Math.max(kbOffset, layoutShrink);
+      if (effectiveKbHeight >= 80) {
+        hadVisibleKeyboard = true;
+      } else if (hadVisibleKeyboard && effectiveKbHeight < 75) {
+        dismissStaleSoftKeyboard();
+        return;
+      }
+    }
+    const barHeight = keyBar.offsetHeight || 82;
+    const rowHeight = keyBar.firstElementChild?.offsetHeight || 32;
+    const rowMargin = rowHeight + 4;
+    const inset = keyBar.hidden ? 0 : kbOffset + barHeight;
+    zoom?.setKeyboardInset?.(inset, input.getAnchorClientY?.(), rowMargin);
   }
-  window.visualViewport?.addEventListener('resize', syncKeyBarPosition);
-  window.visualViewport?.addEventListener('scroll', syncKeyBarPosition);
+  if (touchViewer) {
+    window.addEventListener('resize', syncKeyBarPosition);
+    window.visualViewport?.addEventListener('resize', syncKeyBarPosition);
+    window.visualViewport?.addEventListener('scroll', syncKeyBarPosition);
+  }
 
   const modButtons = new Map();
   input.onModifiersChange = () => {
@@ -307,11 +390,12 @@ export function installMobileUI({
     hideBtn.setAttribute('aria-label', t('keys.hide'));
     preventBlur(hideBtn);
     hideBtn.onclick = () => {
+      hadVisibleKeyboard = false;
       input.closeSoftKeyboard();
       keyBar.hidden = true;
-      $('keyboardButton').setAttribute('aria-pressed', 'false');
       zoom?.setKeyboardInset?.(0);
       refreshTouchMode();
+      restoreStageFocus?.(hideBtn);
     };
     botRow.append(hideBtn);
     keyBar.append(topRow, botRow);
@@ -319,17 +403,20 @@ export function installMobileUI({
 
   softKeyboard.addEventListener('focus', () => {
     if (!touchViewer) return;
+    hadVisibleKeyboard = false;
+    const currentWidth = window.innerWidth || 0;
+    const currentHeight = window.visualViewport?.height || window.innerHeight || 0;
+    kbOpenWidth = currentWidth;
+    kbBaselineHeight = unobstructedHeightByWidth.get(currentWidth) ?? (fullViewportHeight || currentHeight);
     buildKeyBar();
     keyBar.hidden = false;
-    mouseDock.hidden = true;
-    if (dockKeyboard) dockKeyboard.hidden = true;
-    $('keyboardButton').setAttribute('aria-pressed', 'true');
+    refreshTouchMode();
     syncKeyBarPosition();
     setTimeout(syncKeyBarPosition, 120);
   });
   softKeyboard.addEventListener('blur', () => {
+    hadVisibleKeyboard = false;
     keyBar.hidden = true;
-    $('keyboardButton').setAttribute('aria-pressed', 'false');
     zoom?.setKeyboardInset?.(0);
     refreshTouchMode();
   });
@@ -342,7 +429,6 @@ export function installMobileUI({
       input.openSoftKeyboard();
     }
   };
-  $('keyboardButton').onclick = toggleSoftKeyboard;
   if (dockKeyboard) {
     dockKeyboard.onclick = (e) => {
       e.stopPropagation();

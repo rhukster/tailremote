@@ -7,12 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32) && !defined(__APPLE__)
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/random.h>
-#include <unistd.h>
-#endif
 #include <mbedtls/ecdsa.h>
 #include <mbedtls/ecp.h>
 #include <mbedtls/pk.h>
@@ -87,52 +81,6 @@ struct tailrtc_dtls_s {
 #define DTLS_RNG_FN     tailrtc_apple_random
 #define DTLS_RNG_CTX(d) NULL
 #else
-int tailrtc_linux_random(void *ctx, unsigned char *buf, size_t len)
-{
-    (void)ctx;
-    if (len == 0u) {
-        return 0;
-    }
-    if (!buf) {
-        return -1;
-    }
-    size_t off = 0u;
-    while (off < len) {
-        ssize_t n = getrandom(buf + off, len - off, 0);
-        if (n > 0) {
-            off += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n < 0 && errno == ENOSYS) {
-            int flags = O_RDONLY;
-#ifdef O_CLOEXEC
-            flags |= O_CLOEXEC;
-#endif
-            int fd = open("/dev/urandom", flags);
-            if (fd < 0) {
-                return -1;
-            }
-            while (off < len) {
-                ssize_t r = read(fd, buf + off, len - off);
-                if (r > 0) {
-                    off += (size_t)r;
-                } else if (r < 0 && errno == EINTR) {
-                    continue;
-                } else {
-                    close(fd);
-                    return -1;
-                }
-            }
-            close(fd);
-            return 0;
-        }
-        return -1;
-    }
-    return 0;
-}
 #define DTLS_RNG_FN     tailrtc_linux_random
 #define DTLS_RNG_CTX(d) NULL
 #endif

@@ -4,6 +4,7 @@
 # Usage: ./fork-release.sh "Release notes"   (bump CFBundleShortVersionString in Packaging/Info.plist first)
 # Fork versions add a fourth number to the upstream version they're based on: 2.0.0.1, 2.0.0.2, ...
 set -euo pipefail
+export SDKROOT=${SDKROOT:-macosx}  # Xcode 27.3: plain xcrun resolves the Command Line Tools SDK path
 cd "$(dirname "$0")"
 
 repo=rhukster/tailremote

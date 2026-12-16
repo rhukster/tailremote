@@ -373,7 +373,18 @@ static void run_session_scenario(int destroy_inside_callback)
     avcc[0] = 0; avcc[1] = 0; avcc[2] = 0; avcc[3] = 64;
     avcc[4] = 0x65;
     memset(avcc + 5, 0xAB, 63);
-    int sent_pkts = tailrtc_send_video_frame(rtc, avcc, sizeof(avcc), 1, 90000, 1, sps, sizeof(sps), pps, sizeof(pps));
+    tailrtc_video_frame_t vf = {0};
+    vf.codec = TAILRTC_CODEC_H264;
+    vf.data = avcc;
+    vf.len = sizeof(avcc);
+    vf.is_avcc = 1;
+    vf.rtp_timestamp_90khz = 90000;
+    vf.is_keyframe = 1;
+    vf.sps = sps;
+    vf.sps_len = sizeof(sps);
+    vf.pps = pps;
+    vf.pps_len = sizeof(pps);
+    int sent_pkts = tailrtc_send_video_frame_ex(rtc, &vf);
     CHECK(sent_pkts == 2);
 
     int rtp_received = 0;
@@ -1003,7 +1014,18 @@ static void run_ipv6_loopback_session_scenario(void)
     avcc[0] = 0; avcc[1] = 0; avcc[2] = 0; avcc[3] = 64;
     avcc[4] = 0x65;
     memset(avcc + 5, 0xCD, 63);
-    CHECK(tailrtc_send_video_frame(rtc, avcc, sizeof(avcc), 1, 90000, 1, sps, sizeof(sps), pps, sizeof(pps)) == 2);
+    tailrtc_video_frame_t vf = {0};
+    vf.codec = TAILRTC_CODEC_H264;
+    vf.data = avcc;
+    vf.len = sizeof(avcc);
+    vf.is_avcc = 1;
+    vf.rtp_timestamp_90khz = 90000;
+    vf.is_keyframe = 1;
+    vf.sps = sps;
+    vf.sps_len = sizeof(sps);
+    vf.pps = pps;
+    vf.pps_len = sizeof(pps);
+    CHECK(tailrtc_send_video_frame_ex(rtc, &vf) == 2);
 
     int rtp_received = 0;
     deadline = tailrtc_now_ms() + 2000ULL;

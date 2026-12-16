@@ -1,4 +1,8 @@
+import { setReliableChannelCloseHandler } from './input-sender.js';
 import { installTouchInput } from './input-touch.js';
+import { extractClipboardData } from './transfer-clipboard.js';
+
+export { inputSender } from './input-sender.js';
 
 const modifierBits = {
   ShiftLeft: 1,
@@ -10,450 +14,11 @@ const modifierBits = {
   MetaLeft: 8,
   MetaRight: 8,
 };
-const buttonBits = [1, 4, 2];
+const buttonBits = [1, 4, 2, 8, 16];
+const isMetaCode = (code) => code === 'MetaLeft' || code === 'MetaRight';
 const clamp = (n) => Math.max(0, Math.min(1, n));
-const BIN_MOUSE_MOVE = 0x01;
-const BIN_MOUSE_DOWN = 0x02;
-const BIN_MOUSE_UP = 0x03;
-const BIN_WHEEL = 0x04;
-const BIN_KEY_DOWN = 0x05;
-const BIN_KEY_UP = 0x06;
-const textEncoder = new TextEncoder();
-const toU16 = (n) => Math.round(clamp(n) * 65535);
 
-let activeSender = null;
-let onReliableChannelClose = null;
-
-export function inputSender(channel, mouseChannel) {
-  let pendingMove = null;
-  let pendingWheel = null;
-  let pointerSeq = 0;
-  let lastMoveTime = -Infinity;
-  let lastDragMoveTime = -Infinity;
-  let lastDragArrivalTime = -Infinity;
-  let dragArrivalEmaMs = 12.0;
-  let lastSendStart = 0;
-  let lastRelSendStart = 0;
-  let drainEmaMs = 0;
-  let relDrainEmaMs = 0;
-  let lastSentX = -1;
-  let lastSentY = -1;
-  let lastSentMods = -1;
-  let lastSentOnReliable = false;
-  let unreliableSinceBarrier = false;
-  let lastHoverEvent = null;
-  let movePaceTimer = 0;
-  let wheelPaceTimer = 0;
-  let settleMove = null;
-  let settleStage = 0;
-  let settleTimer = 0;
-  let settleDueAt = 0;
-  let settleNeedsFlush = false;
-  let settleSchedule = null;
-  const MOVE_BASE_INTERVAL_MS = 1.95;
-  const MOVE_MAX_INTERVAL_MS = 8.0;
-  const DRAG_STORM_INTERVAL_MS = 14.0;
-  const DRAG_MAX_INTERVAL_MS = 32.0;
-  const JUMP_BYPASS_U16 = 1000;
-  const WHEEL_MIN_INTERVAL_MS = 8;
-  const UNREL_SETTLE_NORMAL_MS = [9, 22, 48, 100, 185];
-  const UNREL_SETTLE_JUMP_MS = [4, 12, 28, 70, 160];
-  const moveBuf = new ArrayBuffer(10);
-  const moveView = new DataView(moveBuf);
-  const buttonBuf = new ArrayBuffer(11);
-  const buttonView = new DataView(buttonBuf);
-  const wheelBuf = new ArrayBuffer(15);
-  const wheelView = new DataView(wheelBuf);
-  const keyBuf = new ArrayBuffer(260);
-  const keyBytes = new Uint8Array(keyBuf);
-  const moveChannel = (event) => (!event.buttons && mouseChannel?.readyState === 'open' ? mouseChannel : channel);
-  const nextPointerSeq = () => {
-    pointerSeq = (pointerSeq + 1) >>> 0;
-    if (pointerSeq === 0) pointerSeq = 1;
-    return pointerSeq;
-  };
-  function cancelSettle() {
-    if (settleMove && !lastSentOnReliable) {
-      lastSentX = -1;
-      lastSentY = -1;
-    }
-    if (settleTimer) {
-      clearTimeout(settleTimer);
-      settleTimer = 0;
-    }
-    settleMove = null;
-    settleStage = 0;
-    settleNeedsFlush = false;
-    settleSchedule = null;
-  }
-  function scheduleSettle(delayMs) {
-    if (settleTimer) clearTimeout(settleTimer);
-    settleDueAt = performance.now() + delayMs;
-    settleTimer = setTimeout(onSettleTimer, delayMs);
-  }
-  function flushDeferredSettle() {
-    if (!settleNeedsFlush || !settleMove || pendingMove) return;
-    if (
-      mouseChannel?.readyState === 'open' &&
-      (mouseChannel.bufferedAmount || 0) === 0 &&
-      (channel.bufferedAmount || 0) === 0
-    ) {
-      settleNeedsFlush = false;
-      sendMoveRaw(mouseChannel, settleMove);
-    }
-  }
-  function onSettleTimer() {
-    settleTimer = 0;
-    if (!settleMove || !settleSchedule || pendingMove) return;
-    if (mouseChannel?.readyState !== 'open') {
-      cancelSettle();
-      return;
-    }
-    const now = performance.now();
-    const wait = settleDueAt - now;
-    if (wait > 0.5) {
-      settleTimer = setTimeout(onSettleTimer, wait);
-      return;
-    }
-    if (settleStage < settleSchedule.length) {
-      if ((mouseChannel.bufferedAmount || 0) === 0 && (channel.bufferedAmount || 0) === 0) {
-        settleNeedsFlush = false;
-        sendMoveRaw(mouseChannel, settleMove);
-      } else {
-        settleNeedsFlush = true;
-      }
-      settleStage++;
-      if (settleStage < settleSchedule.length) {
-        scheduleSettle(Math.max(1, lastMoveTime + settleSchedule[settleStage] - now));
-      } else {
-        settleMove = null;
-        settleStage = 0;
-        settleSchedule = null;
-      }
-      return;
-    }
-    cancelSettle();
-  }
-  function sendMoveRaw(target, event) {
-    const ux = toU16(event.x);
-    const uy = toU16(event.y);
-    const mods = (event.modifiers || 0) & 0xff;
-    moveView.setUint8(0, BIN_MOUSE_MOVE);
-    moveView.setUint8(1, mods);
-    moveView.setUint16(2, ux, true);
-    moveView.setUint16(4, uy, true);
-    moveView.setUint32(6, nextPointerSeq(), true);
-    if (target.bufferedAmount === 0) {
-      if (target === mouseChannel) lastSendStart = performance.now();
-      else lastRelSendStart = performance.now();
-    }
-    target.send(moveBuf);
-    lastSentX = ux;
-    lastSentY = uy;
-    lastSentMods = mods;
-    lastSentOnReliable = target === channel;
-    if (target === mouseChannel) {
-      unreliableSinceBarrier = true;
-      lastHoverEvent = event;
-    } else {
-      unreliableSinceBarrier = false;
-    }
-  }
-  function sendMove(target, event) {
-    const ux = toU16(event.x);
-    const uy = toU16(event.y);
-    const mods = (event.modifiers || 0) & 0xff;
-    const isReliable = target === channel;
-    if (ux === lastSentX && uy === lastSentY && mods === lastSentMods && (!isReliable || lastSentOnReliable)) return;
-    const jumped = target === mouseChannel && isLargeJump(event);
-    sendMoveRaw(target, event);
-    const now = performance.now();
-    if (target === mouseChannel) {
-      lastMoveTime = now;
-      settleMove = event;
-      settleStage = 0;
-      settleSchedule = jumped ? UNREL_SETTLE_JUMP_MS : UNREL_SETTLE_NORMAL_MS;
-      settleDueAt = now + settleSchedule[0];
-      if (!settleTimer) {
-        settleTimer = setTimeout(onSettleTimer, settleSchedule[0]);
-      }
-    } else {
-      lastDragMoveTime = now;
-      cancelSettle();
-    }
-  }
-  function sendButton(event) {
-    const ux = toU16(event.x);
-    const uy = toU16(event.y);
-    const mods = (event.modifiers || 0) & 0xff;
-    buttonView.setUint8(0, event.action === 'down' ? BIN_MOUSE_DOWN : BIN_MOUSE_UP);
-    buttonView.setUint8(1, mods);
-    buttonView.setUint8(2, (event.button || 0) & 0xff);
-    buttonView.setUint16(3, ux, true);
-    buttonView.setUint16(5, uy, true);
-    buttonView.setUint32(7, nextPointerSeq(), true);
-    channel.send(buttonBuf);
-    lastSentX = ux;
-    lastSentY = uy;
-    lastSentMods = mods;
-    lastSentOnReliable = true;
-    unreliableSinceBarrier = false;
-  }
-  function sendWheel(event) {
-    const hasCoords = Number.isFinite(event.x) && Number.isFinite(event.y);
-    const flags = (event.pixel === false ? 0 : 1) | (hasCoords ? 2 : 0);
-    wheelView.setUint8(0, BIN_WHEEL);
-    wheelView.setUint8(1, (event.modifiers || 0) & 0xff);
-    wheelView.setUint8(2, flags);
-    wheelView.setUint16(3, hasCoords ? toU16(event.x) : 0, true);
-    wheelView.setUint16(5, hasCoords ? toU16(event.y) : 0, true);
-    wheelView.setFloat32(7, event.dx || 0, true);
-    wheelView.setFloat32(11, event.dy || 0, true);
-    channel.send(wheelBuf);
-    if (hasCoords) {
-      lastSentX = -1;
-      lastSentY = -1;
-      lastSentOnReliable = false;
-    }
-  }
-  function sendKey(event) {
-    const { written } = textEncoder.encodeInto(event.code, keyBytes.subarray(4, 259));
-    if (written === 0) return;
-    keyBytes[0] = event.action === 'down' ? BIN_KEY_DOWN : BIN_KEY_UP;
-    keyBytes[1] = (event.modifiers || 0) & 0xff;
-    keyBytes[2] = event.repeat ? 1 : 0;
-    keyBytes[3] = written;
-    channel.send(keyBytes.subarray(0, 4 + written));
-  }
-  channel.bufferedAmountLowThreshold = 0;
-  if (mouseChannel) mouseChannel.bufferedAmountLowThreshold = 0;
-  function canSendMove(target) {
-    if (target.readyState !== 'open') return false;
-    if (target === mouseChannel) {
-      return (target.bufferedAmount || 0) === 0 && (channel.bufferedAmount || 0) === 0;
-    }
-    return (target.bufferedAmount || 0) === 0;
-  }
-  function moveIntervalMs(isReliable) {
-    if (isReliable) {
-      const drain = Math.max(drainEmaMs, relDrainEmaMs);
-      const bp = drain <= 0.6 ? MOVE_BASE_INTERVAL_MS : Math.min(DRAG_MAX_INTERVAL_MS, Math.max(MOVE_BASE_INTERVAL_MS, drain * 5.0));
-      if (dragArrivalEmaMs >= 5.5) return bp;
-      const stormT = Math.min(1, (5.5 - dragArrivalEmaMs) / 1.5);
-      const storm = MOVE_BASE_INTERVAL_MS + stormT * (DRAG_STORM_INTERVAL_MS - MOVE_BASE_INTERVAL_MS);
-      return Math.max(bp, storm);
-    }
-    if (drainEmaMs <= 0.6) return MOVE_BASE_INTERVAL_MS;
-    return Math.min(MOVE_MAX_INTERVAL_MS, Math.max(MOVE_BASE_INTERVAL_MS, drainEmaMs * 2.2));
-  }
-  function isLargeJump(event) {
-    if (lastSentX < 0) return true;
-    const dx = toU16(event.x) - lastSentX;
-    const dy = toU16(event.y) - lastSentY;
-    return dx * dx + dy * dy >= JUMP_BYPASS_U16 * JUMP_BYPASS_U16;
-  }
-  function flushMove(force = false) {
-    if (!pendingMove) return;
-    const target = moveChannel(pendingMove);
-    if (target.readyState !== 'open') return;
-    if (!force && !canSendMove(target)) return;
-    const isReliable = target !== mouseChannel;
-    const now = performance.now();
-    const elapsed = now - (isReliable ? lastDragMoveTime : lastMoveTime);
-    const interval = moveIntervalMs(isReliable);
-    if (!force && elapsed + 0.05 < interval && (isReliable || !isLargeJump(pendingMove))) {
-      if (!movePaceTimer) {
-        movePaceTimer = setTimeout(() => {
-          movePaceTimer = 0;
-          flushMove();
-        }, Math.max(0.5, interval - elapsed));
-      }
-      return;
-    }
-    if (movePaceTimer) {
-      clearTimeout(movePaceTimer);
-      movePaceTimer = 0;
-    }
-    const ev = pendingMove;
-    pendingMove = null;
-    sendMove(target, ev);
-  }
-  function flushWheel(force = false) {
-    if (!pendingWheel || channel.readyState !== 'open') return;
-    if (!force && (channel.bufferedAmount || 0) > 0) return;
-    if (wheelPaceTimer) {
-      clearTimeout(wheelPaceTimer);
-      wheelPaceTimer = 0;
-    }
-    const ev = pendingWheel;
-    pendingWheel = null;
-    sendWheel(ev);
-  }
-  channel.onbufferedamountlow = () => {
-    if (lastRelSendStart > 0) {
-      const dt = Math.min(32, Math.max(0, performance.now() - lastRelSendStart));
-      const alpha = dt < relDrainEmaMs ? 0.5 : 0.2;
-      relDrainEmaMs = relDrainEmaMs * (1 - alpha) + dt * alpha;
-      lastRelSendStart = 0;
-    }
-    if (channel.readyState === 'open') {
-      flushWheel();
-      flushMove();
-      flushDeferredSettle();
-    }
-  };
-  if (typeof channel.addEventListener === 'function') {
-    channel.addEventListener('close', () => {
-      lastRelSendStart = 0;
-      cancelPending();
-      if (activeSender === sender) {
-        activeSender = null;
-        onReliableChannelClose?.();
-      }
-    });
-  }
-  if (mouseChannel) {
-    const onMouseClose = () => {
-      cancelSettle();
-      lastSendStart = 0;
-      if (pendingMove && channel.readyState === 'open') {
-        flushMove();
-      } else {
-        clearMovePending();
-      }
-    };
-    if (typeof mouseChannel.addEventListener === 'function') {
-      mouseChannel.addEventListener('close', onMouseClose);
-    } else {
-      mouseChannel.onclose = onMouseClose;
-    }
-    mouseChannel.onbufferedamountlow = () => {
-      if (lastSendStart > 0) {
-        const dt = Math.min(8, Math.max(0, performance.now() - lastSendStart));
-        const alpha = dt < drainEmaMs ? 0.5 : 0.2;
-        drainEmaMs = drainEmaMs * (1 - alpha) + dt * alpha;
-        lastSendStart = 0;
-      }
-      if (mouseChannel.readyState === 'open') {
-        flushMove();
-        flushDeferredSettle();
-      }
-    };
-  }
-  function clearMovePending() {
-    pendingMove = null;
-    if (movePaceTimer) {
-      clearTimeout(movePaceTimer);
-      movePaceTimer = 0;
-    }
-  }
-  function flushOrClearMove() {
-    cancelSettle();
-    if (pendingMove?.buttons) {
-      flushMove(true);
-    } else {
-      clearMovePending();
-    }
-  }
-  function flushMoveReliable() {
-    cancelSettle();
-    if (pendingMove) {
-      const ev = pendingMove;
-      clearMovePending();
-      if (channel.readyState === 'open') {
-        sendMove(channel, ev);
-      }
-      return;
-    }
-    clearMovePending();
-    if (unreliableSinceBarrier && lastHoverEvent && channel.readyState === 'open') {
-      sendMoveRaw(channel, lastHoverEvent);
-    }
-  }
-  function cancelPending() {
-    clearMovePending();
-    pendingWheel = null;
-    if (wheelPaceTimer) {
-      clearTimeout(wheelPaceTimer);
-      wheelPaceTimer = 0;
-    }
-    cancelSettle();
-  }
-  const sender = (event) => {
-    if (channel.readyState === 'open') activeSender = sender;
-    if (event.type === 'pointer' && event.action === 'move') {
-      const target = moveChannel(event);
-      if (target.readyState !== 'open') return false;
-      if (pendingWheel) flushWheel(true);
-      if (event.buttons) {
-        const now = performance.now();
-        if (lastDragArrivalTime > -Infinity) {
-          const dt = Math.min(50, Math.max(0, now - lastDragArrivalTime));
-          const alpha = dt < dragArrivalEmaMs ? 0.5 : 0.25;
-          dragArrivalEmaMs = dragArrivalEmaMs * (1 - alpha) + dt * alpha;
-        }
-        lastDragArrivalTime = now;
-      }
-      if (pendingMove && pendingMove.buttons && (pendingMove.buttons !== event.buttons || pendingMove.modifiers !== event.modifiers)) {
-        flushMove(true);
-      }
-      pendingMove = event;
-      flushMove();
-      return true;
-    }
-    if (channel.readyState !== 'open') return false;
-    if (event.type === 'wheel') {
-      flushMoveReliable();
-      if (
-        pendingWheel &&
-        pendingWheel.modifiers === event.modifiers &&
-        (pendingWheel.pixel !== false) === (event.pixel !== false)
-      ) {
-        pendingWheel = { ...event, dx: pendingWheel.dx + event.dx, dy: pendingWheel.dy + event.dy };
-      } else {
-        flushWheel(true);
-        pendingWheel = event;
-      }
-      if ((channel.bufferedAmount || 0) === 0) {
-        flushWheel();
-      } else if (!wheelPaceTimer) {
-        wheelPaceTimer = setTimeout(() => {
-          wheelPaceTimer = 0;
-          flushWheel();
-        }, WHEEL_MIN_INTERVAL_MS);
-      }
-    } else if (event.type === 'pointer' && (event.action === 'down' || event.action === 'up')) {
-      flushOrClearMove();
-      if (event.action === 'down') {
-        lastDragMoveTime = -Infinity;
-        lastDragArrivalTime = -Infinity;
-        dragArrivalEmaMs = 12.0;
-      }
-      flushWheel(true);
-      sendButton(event);
-    } else if (
-      event.type === 'key' &&
-      (event.action === 'down' || event.action === 'up') &&
-      typeof event.code === 'string' &&
-      event.code.length > 0 &&
-      event.code.length <= 255
-    ) {
-      flushMoveReliable();
-      flushWheel(true);
-      sendKey(event);
-    } else {
-      flushMoveReliable();
-      flushWheel(true);
-      channel.send(JSON.stringify(event));
-    }
-    return true;
-  };
-  sender.cancelPending = cancelPending;
-  activeSender = sender;
-  return sender;
-}
-
-export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, onBeforePaste, onRemoteClipboardAction }) {
+export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, onBeforePaste, onRemoteClipboardAction }) {
   const rawTransmit = send;
   let wireButtons = 0;
   function transmit(event) {
@@ -530,45 +95,43 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       else if (generation === inputGeneration) onCancel?.();
     });
   }
-  function mimeToExt(type) {
-    const sub = String(type || '').toLowerCase().split('/')[1]?.split(';')[0]?.split('+')[0] || '';
-    if (sub === 'jpeg') return 'jpg';
-    if (/^[a-z0-9]+$/.test(sub)) return sub;
-    return 'png';
+  const isAppleClient =
+    typeof navigator !== 'undefined' &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  const isMacClient =
+    isAppleClient &&
+    !/iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+  let pasteCatcher = null;
+  let capturingPaste = false;
+  if (typeof document.createElement === 'function' && typeof stage.append === 'function') {
+    pasteCatcher = document.createElement('div');
+    pasteCatcher.tabIndex = -1;
+    pasteCatcher.contentEditable = 'true';
+    pasteCatcher.spellcheck = false;
+    pasteCatcher.setAttribute?.('aria-hidden', 'true');
+    pasteCatcher.style.cssText =
+      'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none;font-size:16px;user-select:text;-webkit-user-select:text;';
+    pasteCatcher.addEventListener?.('blur', () => {
+      if (!capturingPaste) return;
+      capturingPaste = false;
+      pasteCatcher.textContent = '';
+      releaseAll();
+    });
+    stage.append(pasteCatcher);
   }
-  const hasHtmlMedia = (html) => /<(?:img|svg|picture|canvas|video|object)\b|data:image\//i.test(html);
-  function extractClipboardData(dt) {
-    if (!dt) return { kind: 'empty' };
-    const rawFiles = Array.from(dt.files || []);
-    if (!rawFiles.length && dt.items) {
-      for (const item of dt.items) {
-        if (item.kind === 'file') {
-          const f = item.getAsFile();
-          if (f) rawFiles.push(f);
-        }
+  function restoreFromPasteCatcher() {
+    if (!capturingPaste) return;
+    capturingPaste = false;
+    if (pasteCatcher) {
+      pasteCatcher.textContent = '';
+      if (document.activeElement === pasteCatcher) {
+        stage.focus({ preventScroll: true });
       }
     }
-    if (rawFiles.length) {
-      const ts = Date.now();
-      const files = rawFiles.map((file, i) => {
-        if (file.name && file.name.trim()) return file;
-        const ext = mimeToExt(file.type);
-        const suffix = rawFiles.length > 1 ? `-${i + 1}` : '';
-        return new File([file], `clipboard-${ts}${suffix}.${ext}`, {
-          type: file.type,
-          lastModified: file.lastModified,
-        });
-      });
-      return { kind: 'files', files };
-    }
-    const html = dt.getData('text/html');
-    const text = dt.getData('text/plain');
-    if (html && (hasHtmlMedia(html) || !text)) return { kind: 'html', html, text };
-    if (text) return { kind: 'text', text };
-    return { kind: 'empty' };
   }
   let pendingPaste = null;
   function clearPendingPaste() {
+    restoreFromPasteCatcher();
     if (!pendingPaste) return;
     const entry = pendingPaste;
     pendingPaste = null;
@@ -583,8 +146,20 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   let lastClick = { button: -1, count: 0 };
   const held = new Set();
   const wireHeld = new Set();
+  const resolvedCodes = new Map();
+  const metaChordKeys = new Set();
   const pendingModReleases = new Map();
   const { latched } = state;
+  const hasPhysicalMeta = () => held.has('MetaLeft') || held.has('MetaRight');
+  function flushMetaChordKeys(mods) {
+    if (!metaChordKeys.size) return;
+    const codes = [...metaChordKeys];
+    metaChordKeys.clear();
+    for (const code of codes) {
+      held.delete(code);
+      key('up', code, mods, false);
+    }
+  }
   let onModifiersChange = null;
   function wireModMask() {
     let mask = 0;
@@ -686,9 +261,10 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     const { viewport } = zoom;
     if (!crop && (clientX < viewport.left || clientX >= viewport.left + viewport.width ||
                   clientY < viewport.top || clientY >= viewport.top + viewport.height)) return null;
-    const x = (clientX - frame.left) / frame.width,
-      y = (clientY - frame.top) / frame.height;
-    if (!crop && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
+    if (!crop && (clientX < frame.left || clientX > frame.left + frame.width ||
+                  clientY < frame.top || clientY > frame.top + frame.height)) return null;
+    const x = (clientX - frame.left) / Math.max(1, frame.width - 1),
+      y = (clientY - frame.top) / Math.max(1, frame.height - 1);
     return { x: clamp(x), y: clamp(y) };
   }
   function pointer(action, button, flags = 0, detail = 0) {
@@ -724,8 +300,9 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
 
   // Mouse events supply the OS multi-click count. Keep a drag active across the video edges.
   stage.addEventListener('mousedown', (event) => {
+    if (event.button === 3 || event.button === 4) event.preventDefault();
     const p = pointAt(event.clientX, event.clientY);
-    if (!p || event.button > 2) return;
+    if (!p || !buttonBits[event.button]) return;
     event.preventDefault();
     stage.focus({ preventScroll: true });
     state.pos = p;
@@ -741,9 +318,19 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   });
   document.addEventListener('mouseleave', () => clearHudAvoidance());
   window.addEventListener('mouseup', (event) => {
-    if (!(state.buttons & buttonBits[event.button])) return;
+    const bit = buttonBits[event.button];
+    if (!bit || !(state.buttons & bit)) {
+      if ((event.button === 3 || event.button === 4) && (event.target === stage || stage.contains(event.target))) {
+        event.preventDefault();
+      }
+      return;
+    }
+    event.preventDefault();
     state.pos = pointAt(event.clientX, event.clientY, true) || state.pos;
     pointer('up', event.button, modifiers(event), event.detail);
+  });
+  stage.addEventListener('auxclick', (event) => {
+    if (event.button === 3 || event.button === 4) event.preventDefault();
   });
   stage.addEventListener('contextmenu', (event) => event.preventDefault());
   let pinch, pinchTimer;
@@ -758,7 +345,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     clearTimeout(pinchTimer);
   }
 
-  // Safari reports the scale since the start; macOS expects each step.
+  // Convert cumulative gesture scale to incremental delta.
   let scale = 1;
   stage.addEventListener('gesturestart', (event) => {
     event.preventDefault();
@@ -808,27 +395,104 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     { passive: false },
   );
 
+  const hangulDegradedKeys = new Set(['', 'HangulMode', 'Process', 'Unidentified', 'Alt', 'AltGraph']);
+  const hangulDegradedKeyCodes = new Set([21, 18, 229]);
+  function rawKeyCode(event) {
+    return event.code && event.code !== 'Unidentified' ? event.code : '';
+  }
+  function resolveKeyCode(event) {
+    const raw = rawKeyCode(event);
+    if (getHost?.()?.platform === 'windows' && event.key === 'HangulMode') return 'Lang1';
+    return raw;
+  }
+  function matchesResolvedEntry(raw, event, entry) {
+    if (!entry) return false;
+    if (raw) return true;
+    if (!hangulDegradedKeys.has(event.key || '')) return false;
+    const kc = event.keyCode || 0;
+    if (kc && kc !== entry.keyCode && !hangulDegradedKeyCodes.has(kc)) return false;
+    if (event.location && entry.location && event.location !== entry.location) return false;
+    return true;
+  }
+  function hasResolvedKey(event) {
+    if (resolveKeyCode(event)) return true;
+    if (event.type !== 'keyup' && !event.repeat) return false;
+    const raw = rawKeyCode(event);
+    return matchesResolvedEntry(raw, event, resolvedCodes.get(raw));
+  }
   function hardwareKey(event) {
-    if (!event.code || event.code === 'Unidentified') return;
     const down = event.type === 'keydown';
-    const imeBlocked = event.isComposing || (event.keyCode === 229 && event.key !== 'Dead');
-    if (imeBlocked && (down || (!held.has(event.code) && !wireHeld.has(event.code)))) return;
-    if (down && !event.repeat && onBeforePaste && event.code === 'KeyV' &&
+    const raw = rawKeyCode(event);
+    let code;
+    if (down) {
+      const entry = resolvedCodes.get(raw);
+      const prev = matchesResolvedEntry(raw, event, entry) ? entry.code : undefined;
+      code = event.repeat && prev ? prev : resolveKeyCode(event);
+      if (!code) return;
+      if (prev && prev !== code) {
+        resolvedCodes.delete(raw);
+        if (held.delete(prev)) key('up', prev, eventModifiers(event), false);
+      }
+      if (code !== raw && !(event.repeat && prev)) {
+        resolvedCodes.set(raw, { code, keyCode: event.keyCode || 0, location: event.location || 0 });
+      }
+    } else {
+      const entry = resolvedCodes.get(raw);
+      if (matchesResolvedEntry(raw, event, entry)) {
+        code = entry.code;
+        resolvedCodes.delete(raw);
+      } else {
+        code = resolveKeyCode(event);
+      }
+      if (!code) return;
+    }
+    if (down && getHost?.()?.platform === 'windows' &&
+        event.ctrlKey && event.altKey && !event.metaKey &&
+        (code === 'End' || code === 'Delete')) {
+      event.preventDefault();
+      if (!event.repeat) sendSas();
+      return;
+    }
+    const isMod = Boolean(modifierBits[code]);
+    const mods = eventModifiers(event);
+    if (down && isAppleClient) {
+      if (!isMod && !event.repeat && metaChordKeys.size) flushMetaChordKeys(mods);
+      if (!isMod && !held.has(code) && (event.metaKey || hasPhysicalMeta())) {
+        metaChordKeys.add(code);
+      }
+    }
+    if (down && !event.repeat && onBeforePaste && code === 'KeyV' &&
         ((event.metaKey && !event.shiftKey) || event.ctrlKey) && !event.altKey) {
-      const mods = eventModifiers(event);
-      held.add(event.code);
+      const isNativePaste = isMacClient
+        ? (event.metaKey && !event.ctrlKey && !event.shiftKey)
+        : (event.ctrlKey && !event.metaKey);
+      held.add(code);
       clearPendingPaste();
+      if (!isNativePaste) {
+        event.preventDefault();
+        paste(
+          () => emitKey('down', 'KeyV', mods, false),
+          undefined,
+          () => { held.delete('KeyV'); },
+        );
+        return;
+      }
       let resolvePaste;
       const payloadPromise = new Promise((resolve) => { resolvePaste = resolve; });
       const entry = {
         resolve(payload) {
           if (pendingPaste === entry) pendingPaste = null;
           clearTimeout(entry.timer);
+          restoreFromPasteCatcher();
           resolvePaste(payload);
         },
         timer: setTimeout(() => entry.resolve(undefined), 80),
       };
       pendingPaste = entry;
+      if (pasteCatcher && document.activeElement === stage) {
+        capturingPaste = true;
+        pasteCatcher.focus({ preventScroll: true });
+      }
       paste(
         () => emitKey('down', 'KeyV', mods, false),
         payloadPromise,
@@ -837,21 +501,43 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       return;
     }
     if (down && !event.repeat && onRemoteClipboardAction &&
-        (event.code === 'KeyC' || event.code === 'KeyX') &&
+        (code === 'KeyC' || code === 'KeyX') &&
         ((event.metaKey && !event.shiftKey) || event.ctrlKey) && !event.altKey) {
       enqueue(() => onRemoteClipboardAction());
     }
     event.preventDefault();
     if (down) {
-      held.add(event.code);
+      held.add(code);
     } else {
-      held.delete(event.code);
-      if (latched.delete(event.code)) onModifiersChange?.();
+      held.delete(code);
+      if (metaChordKeys.size) {
+        if (isMetaCode(code)) {
+          if (!hasPhysicalMeta()) flushMetaChordKeys(mods);
+        } else {
+          metaChordKeys.delete(code);
+        }
+      }
+      if (latched.delete(code)) onModifiersChange?.();
     }
-    key(down ? 'down' : 'up', event.code, eventModifiers(event), event.repeat);
+    key(down ? 'down' : 'up', code, mods, event.repeat);
+  }
+  const isUnclaimedFocus = (node) =>
+    !node || node === window || node === document ||
+    node === document.body || node === document.documentElement;
+  function fallbackHardwareKey(event) {
+    if (event.defaultPrevented || !hasResolvedKey(event)) return;
+    if (!isUnclaimedFocus(document.activeElement) || !isUnclaimedFocus(event.target)) return;
+    const conn = document.getElementById?.('connection');
+    if (conn && !conn.hidden) return;
+    const panel = document.getElementById?.('panel');
+    if (panel?.open) return;
+    if (event.type === 'keydown') stage.focus?.({ preventScroll: true });
+    hardwareKey(event);
   }
   stage.addEventListener('keydown', hardwareKey);
   stage.addEventListener('keyup', hardwareKey);
+  window.addEventListener('keydown', fallbackHardwareKey);
+  window.addEventListener('keyup', fallbackHardwareKey);
   window.addEventListener('paste', (event) => {
     if (!onBeforePaste || !pendingPaste) return;
     if (document.activeElement !== stage && !stage.contains(document.activeElement)) return;
@@ -894,7 +580,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     onRemoteClipboardAction,
   });
 
-  function releaseAll() {
+  function releaseAll(emitWire = true) {
     cancelPending?.();
     rawTransmit.cancelPending?.();
     cancelSoftKeyboard();
@@ -904,53 +590,50 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     queuedMove = null;
     endPinch();
     const hadLatched = latched.size > 0;
-    for (const code of [...wireHeld]) emitKey('up', code, 0);
+    if (emitWire) {
+      for (const code of [...wireHeld]) emitKey('up', code, 0);
+    }
     held.clear();
     wireHeld.clear();
+    resolvedCodes.clear();
+    metaChordKeys.clear();
     latched.clear();
     pendingModReleases.clear();
     if (hadLatched) onModifiersChange?.();
-    const buttonsToRelease = wireButtons | state.buttons;
-    for (let button = 0; button < buttonBits.length; button++)
-      if (buttonsToRelease & buttonBits[button]) pointer('up', button);
+    if (emitWire) {
+      const buttonsToRelease = wireButtons | state.buttons;
+      for (let button = 0; button < buttonBits.length; button++)
+        if (buttonsToRelease & buttonBits[button]) pointer('up', button);
+    }
     state.buttons = 0;
     wireButtons = 0;
     cancelGesture();
   }
-  function resetOnChannelClose() {
-    cancelPending?.();
-    rawTransmit.cancelPending?.();
-    cancelSoftKeyboard();
-    inputGeneration++;
-    clearPendingPaste();
-    pendingInput = null;
-    queuedMove = null;
-    endPinch();
-    const hadLatched = latched.size > 0;
-    held.clear();
-    wireHeld.clear();
-    latched.clear();
-    pendingModReleases.clear();
-    if (hadLatched) onModifiersChange?.();
-    state.buttons = 0;
-    wireButtons = 0;
-    cancelGesture();
+  function sendSas() {
+    releaseAll();
+    return transmit({ type: 'sas' });
   }
-  onReliableChannelClose = resetOnChannelClose;
-  // Release device state on deactivation; modifier-up can go to another window.
-  window.addEventListener('blur', () => releaseAll({ cancelPaste: true }));
-  stage.addEventListener('blur', () => releaseAll({ cancelPaste: true }));
+  setReliableChannelCloseHandler(() => releaseAll(false));
+  // Release device state on deactivation.
+  window.addEventListener('blur', () => releaseAll());
+  stage.addEventListener('blur', () => {
+    if (capturingPaste) return;
+    releaseAll();
+  });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) releaseAll({ cancelPaste: true });
+    if (document.hidden) releaseAll();
   });
   return {
     releaseAll,
+    sendSas,
     openSoftKeyboard,
     closeSoftKeyboard,
     isSoftKeyboardOpen,
     getAnchorClientY() {
       const { frame } = zoom;
-      return frame ? frame.top + state.pos.y * frame.height : null;
+      if (!frame) return null;
+      const anchorY = lastClick.button >= 0 ? lastClick.y : state.pos.y;
+      return frame.top + anchorY * frame.height;
     },
     keyTap,
     keyCombo(modCode, keyCode) {
@@ -994,7 +677,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       renderCursor();
     },
     mouseButtonDown(button) {
-      if (!zoom.frame) return;
+      if (!zoom.frame || !buttonBits[button]) return;
       moveTrackpad(0, 0);
       if (!(state.buttons & buttonBits[button])) pointer('down', button, modifiers());
     },

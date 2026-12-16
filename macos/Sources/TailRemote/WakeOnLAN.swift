@@ -60,7 +60,7 @@ struct WakeResult: Equatable, Sendable {
 enum WakeOnLAN {
     static let magicPacketLength = 102
     static let wolPort: UInt16 = 9
-    typealias RelaySender = @Sendable (_ peerURL: URL, _ mac: String, _ broadcast: String?) async throws -> String
+    typealias RelaySender = @Sendable (_ peerURL: URL, _ mac: String, _ broadcast: String?) throws -> String
 
     private static let relaySession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -255,7 +255,7 @@ enum WakeOnLAN {
 
     // MARK: - Local vs Relay Routing
 
-    static func relayWake(to peerURL: URL, mac: String, broadcast: String?) async throws -> String {
+    static func relayWake(to peerURL: URL, mac: String, broadcast: String?) throws -> String {
         var req = URLRequest(url: peerURL.appendingPathComponent("api/wake"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
         req.httpMethod = "POST"
         req.setValue(peerURL.absoluteString, forHTTPHeaderField: "Origin")
@@ -263,9 +263,23 @@ enum WakeOnLAN {
         var payload: [String: Any] = ["mac": mac]
         if let broadcast, !broadcast.isEmpty { payload["broadcast"] = broadcast }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, response) = try await relaySession.data(for: req)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        let dict = try? JSONObject.decode(data)
+        final class Box: @unchecked Sendable {
+            var data: Data?
+            var response: URLResponse?
+            var error: Error?
+        }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+        relaySession.dataTask(with: req) { data, response, error in
+            box.data = data
+            box.response = response
+            box.error = error
+            sem.signal()
+        }.resume()
+        sem.wait()
+        if let error = box.error { throw error }
+        let code = (box.response as? HTTPURLResponse)?.statusCode ?? 0
+        let dict = box.data.flatMap { try? JSONObject.decode($0) }
         guard code == 200 else {
             throw PlatformError((dict?["error"] as? String) ?? "Relay host returned HTTP \(code).", status: 502)
         }
@@ -278,13 +292,13 @@ enum WakeOnLAN {
         onlinePeers: [DesktopPeer], localDeviceName: String, localLANs: [LANInterface]? = nil,
         localSender: ((_ mac: String, _ broadcast: String?) throws -> Void)? = nil,
         relaySender: RelaySender? = nil
-    ) async throws -> WakeResult {
+    ) throws -> WakeResult {
         guard let normalized = normalizeMAC(mac) else {
             throw PlatformError("Invalid MAC address. Expected XX:XX:XX:XX:XX:XX.", status: 400)
         }
         let iface = LANInterface(mac: normalized, ip: targetIP ?? "", broadcast: broadcast ?? "", subnet: subnet ?? "")
-        return try await wakeInterfaces([iface], broadcastOverride: broadcast, onlinePeers: onlinePeers,
-                                        localDeviceName: localDeviceName, localLANs: localLANs, localSender: localSender, relaySender: relaySender)
+        return try wakeInterfaces([iface], broadcastOverride: broadcast, onlinePeers: onlinePeers,
+                                  localDeviceName: localDeviceName, localLANs: localLANs, localSender: localSender, relaySender: relaySender)
     }
 
     private static func effectiveBroadcast(_ override: String?, for iface: LANInterface) -> String? {
@@ -319,7 +333,7 @@ enum WakeOnLAN {
         onlinePeers: [DesktopPeer], localDeviceName: String, localLANs: [LANInterface]? = nil,
         localSender: ((_ mac: String, _ broadcast: String?) throws -> Void)? = nil,
         relaySender: RelaySender? = nil
-    ) async throws -> WakeResult {
+    ) throws -> WakeResult {
         if let local = try tryLocalWake(interfaces, broadcastOverride: broadcastOverride,
                                         localDeviceName: localDeviceName, localLANs: localLANs,
                                         localSender: localSender) {
@@ -332,7 +346,7 @@ enum WakeOnLAN {
             for peer in onlinePeers where peer.available && matchesSubnet(interfaces: peer.lan, subnet: iface.subnet, ip: iface.ip) {
                 guard let url = peer.url else { continue }
                 do {
-                    let via = try await sendRelay(url, iface.mac, bcast)
+                    let via = try sendRelay(url, iface.mac, bcast)
                     return WakeResult(mac: iface.mac, via: via.isEmpty ? peer.name : via, relayed: true)
                 } catch { lastRelayError = error }
             }

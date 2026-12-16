@@ -155,7 +155,7 @@ static uint32_t decode_len(RangeDecoder *rc, uint16_t *lenProbs, uint32_t posSta
 
 #define TEST_86_MS_BYTE(b) ((((uint32_t)(b) + 1u) & 0xFEu) == 0u)
 
-static void bcj_x86_decode(uint8_t *data, size_t size) {
+void TrBcjX86Decode(uint8_t *data, size_t size) {
     static const uint8_t kMaskToAllowedStatus[8] = {1, 1, 1, 0, 1, 0, 0, 0};
     static const uint8_t kMaskToBitNumber[8] = {0, 1, 2, 2, 3, 3, 3, 3};
     if (size < 5u) return;
@@ -347,6 +347,6 @@ int TrLzmaBcjDecode(const uint8_t *src, size_t srcSize,
     }
 
     if (rc.err || outPos != targetSize) return 0;
-    bcj_x86_decode(outBuf, targetSize);
+    TrBcjX86Decode(outBuf, targetSize);
     return 1;
 }

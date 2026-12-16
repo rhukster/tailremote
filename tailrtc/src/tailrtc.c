@@ -1,5 +1,6 @@
 #include "tailrtc_internal.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -9,8 +10,12 @@
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/time.h>
+#if !defined(__APPLE__)
+#include <sys/random.h>
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -91,17 +96,6 @@ uint64_t tailrtc_now_unix_us(void)
     return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
 }
 #endif
-
-int tailrtc_random_bytes(uint8_t *out, size_t len)
-{
-#if defined(_WIN32)
-    return tailrtc_cng_random(NULL, out, len) == 0 ? 0 : -1;
-#elif defined(__APPLE__)
-    return tailrtc_apple_random(NULL, out, len) == 0 ? 0 : -1;
-#else
-    return tailrtc_linux_random(NULL, out, len) == 0 ? 0 : -1;
-#endif
-}
 
 static int random_alnum(char *out, size_t count)
 {
@@ -592,7 +586,6 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     tailrtc_mutex_lock(&rtc->stats_lock);
     rtc->negotiated_codec = rtc->offer.video_codec;
     rtc->negotiated_video_pt = rtc->offer.video_pt;
-    rtc->negotiated_h264_pt = rtc->offer.h264_pt;
     rtc->negotiated_rtx_pt = rtc->offer.rtx_pt;
     rtc->negotiated_twcc_ext_id = rtc->offer.twcc_ext_id;
     rtc->available_outgoing_bitrate_bps = rtc->bwe.target_bps;
@@ -737,7 +730,6 @@ void tailrtc_get_stats(tailrtc_t *rtc, tailrtc_stats_t *out)
     out->available_outgoing_bitrate_bps = rtc->available_outgoing_bitrate_bps;
     out->target_bitrate_bps = rtc->target_bitrate_bps;
     out->negotiated_codec = rtc->negotiated_codec;
-    out->negotiated_h264_pt = rtc->negotiated_h264_pt;
     out->negotiated_video_pt = rtc->negotiated_video_pt;
     out->negotiated_rtx_pt = rtc->negotiated_rtx_pt;
     out->negotiated_twcc_ext_id = rtc->negotiated_twcc_ext_id;

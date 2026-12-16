@@ -31,6 +31,9 @@ typedef struct TrLzmaHeader {
 /* Parse and validate the 17-byte TRL1 header. Returns 1 on success, 0 on error. */
 int TrLzmaParseHeader(const uint8_t *src, size_t srcSize, TrLzmaHeader *hdr);
 
+/* Apply inverse x86/x64 BCJ (E8/E9 CALL/JMP) filter in place. */
+void TrBcjX86Decode(uint8_t *data, size_t size);
+
 /*
  * Decode a TRL1 payload (header + raw LZMA1 + x86 BCJ) into caller-supplied outBuf.
  * - outSize must be >= hdr.uncompressedSize.

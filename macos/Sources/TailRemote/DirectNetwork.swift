@@ -28,10 +28,50 @@ struct DirectNetworkConfig: Equatable, Sendable {
         self.token = token
     }
 
+    private static let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
+    static let shortTokenLength = 6
+
     static func generateToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: 16)
+        var bytes = [UInt8](repeating: 0, count: shortTokenLength)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        return bytes.map { String(format: "%02x", $0) }.joined()
+        var chars = [UInt8]()
+        chars.reserveCapacity(shortTokenLength)
+        for b in bytes {
+            chars.append(crockfordAlphabet[Int(b & 31)])
+        }
+        return String(decoding: chars, as: UTF8.self)
+    }
+
+    static func isShortToken(_ token: String) -> Bool {
+        let bytes = Array(token.utf8)
+        guard bytes.count == shortTokenLength else { return false }
+        for b in bytes {
+            if !crockfordAlphabet.contains(b) { return false }
+        }
+        return true
+    }
+
+    static func normalizeShortCandidate(_ candidate: String) -> String {
+        var out = [UInt8]()
+        out.reserveCapacity(candidate.utf8.count)
+        for raw in candidate.utf8 {
+            if raw == 0x20 || raw == 0x09 || raw == 0x0A || raw == 0x0D || raw == 0x2D {
+                continue
+            }
+            var c = raw
+            if c >= 0x61 && c <= 0x7A { c -= 32 }
+            if c == 0x4F { c = 0x30 } // O -> 0
+            else if c == 0x49 || c == 0x4C { c = 0x31 } // I, L -> 1
+            out.append(c)
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func tokenMatches(_ candidate: String, expected: String) -> Bool {
+        if isShortToken(expected) {
+            return constantTimeEqual(normalizeShortCandidate(candidate), expected)
+        }
+        return constantTimeEqual(candidate, expected)
     }
 
     static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
@@ -53,6 +93,151 @@ struct DirectNetworkInterface: Equatable, Sendable {
 }
 
 enum DirectNetwork {
+    enum PeerAddress: Equatable, Sendable {
+        case v4(UInt32)
+        case v6(UInt64, UInt64, scope: String?)
+
+        var isLoopback: Bool {
+            switch self {
+            case .v4(let addr):
+                return (addr & 0xFF00_0000) == 0x7F00_0000
+            case .v6(let hi, let lo, _):
+                return hi == 0 && lo == 1
+            }
+        }
+    }
+
+    static func parsePeerAddress(_ raw: String) -> PeerAddress? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.utf8.contains(0) else { return nil }
+        var host = trimmed[...]
+        if host.hasPrefix("[") {
+            guard host.hasSuffix("]") else { return nil }
+            host = host.dropFirst().dropLast()
+        }
+        var rawZone: String?
+        if let pct = host.firstIndex(of: "%") {
+            let zone = host[host.index(after: pct)...]
+            guard !zone.isEmpty else { return nil }
+            rawZone = String(zone)
+            host = host[..<pct]
+        }
+        guard !host.isEmpty else { return nil }
+        let ip = String(host)
+
+        var v4 = in_addr()
+        if ip.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return .v4(UInt32(bigEndian: v4.s_addr))
+        }
+
+        var v6 = in6_addr()
+        if ip.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            return peerAddress(fromIPv6: v6, rawZone: rawZone)
+        }
+        return nil
+    }
+
+    static func isLocalPeerIP(_ rawIP: String?) -> Bool {
+        guard let rawIP, let target = parsePeerAddress(rawIP) else { return false }
+        if target.isLoopback { return true }
+
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return false }
+        defer { freeifaddrs(first) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, let addr = current.pointee.ifa_addr else { continue }
+            switch target {
+            case .v4(let targetV4):
+                guard addr.pointee.sa_family == UInt8(AF_INET),
+                      Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else { continue }
+                let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                if UInt32(bigEndian: sin.sin_addr.s_addr) == targetV4 { return true }
+            case .v6:
+                guard addr.pointee.sa_family == UInt8(AF_INET6),
+                      Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size else { continue }
+                let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let ifName = current.pointee.ifa_name.map { String(cString: $0) }
+                let candidate = peerAddress(
+                    fromIPv6: sin6.sin6_addr,
+                    scopeID: sin6.sin6_scope_id,
+                    fallbackZone: ifName
+                )
+                if candidate == target { return true }
+            }
+        }
+        return false
+    }
+
+    static func isLocalPeerIP(_ rawIP: String?, localAddresses: [String]) -> Bool {
+        guard let rawIP, let target = parsePeerAddress(rawIP) else { return false }
+        if target.isLoopback { return true }
+        return localAddresses.contains { parsePeerAddress($0) == target }
+    }
+
+    private static func canonicalScope(rawZone: String?, scopeID: UInt32, fallbackZone: String? = nil) -> String? {
+        if let rawZone, !rawZone.isEmpty {
+            if let numeric = UInt32(rawZone), numeric != 0 {
+                return interfaceName(forIndex: numeric) ?? String(numeric)
+            }
+            return rawZone.lowercased()
+        }
+        if scopeID != 0 {
+            return interfaceName(forIndex: scopeID) ?? String(scopeID)
+        }
+        if let fallbackZone, !fallbackZone.isEmpty {
+            return fallbackZone.lowercased()
+        }
+        return nil
+    }
+
+    private static func interfaceName(forIndex index: UInt32) -> String? {
+        var buf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+        guard if_indextoname(index, &buf) != nil else { return nil }
+        return String(cString: buf).lowercased()
+    }
+
+    private static func peerAddress(
+        fromIPv6 addr: in6_addr,
+        rawZone: String? = nil,
+        scopeID: UInt32 = 0,
+        fallbackZone: String? = nil
+    ) -> PeerAddress {
+        var copy = addr
+        return withUnsafeBytes(of: &copy) { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            var isV4Mapped = b[10] == 0xFF && b[11] == 0xFF
+            if isV4Mapped {
+                for i in 0..<10 where b[i] != 0 {
+                    isV4Mapped = false
+                    break
+                }
+            }
+            if isV4Mapped {
+                let v4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
+                return .v4(v4)
+            }
+            let isLinkLocal = b[0] == 0xFE && (b[1] & 0xC0) == 0x80
+            let kameScope: UInt32 = isLinkLocal ? ((UInt32(b[2]) << 8) | UInt32(b[3])) : 0
+            var hi: UInt64 = 0
+            for i in 0..<8 {
+                let byte = (isLinkLocal && (i == 2 || i == 3)) ? 0 : b[i]
+                hi = (hi << 8) | UInt64(byte)
+            }
+            var lo: UInt64 = 0
+            for i in 8..<16 {
+                lo = (lo << 8) | UInt64(b[i])
+            }
+            let scope: String? = isLinkLocal
+                ? canonicalScope(rawZone: rawZone, scopeID: scopeID != 0 ? scopeID : kameScope, fallbackZone: fallbackZone)
+                : nil
+            return .v6(hi, lo, scope: scope)
+        }
+    }
+
     static func interfaces() -> [DirectNetworkInterface] {
         var pointer: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&pointer) == 0, let first = pointer else { return [] }
@@ -75,7 +260,7 @@ enum DirectNetwork {
                               &hostBuffer, socklen_t(hostBuffer.count),
                               nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let ip = String(cString: hostBuffer)
-            guard !ip.hasPrefix("127."), !ip.hasPrefix("169.254."), !seen.contains(ip) else { continue }
+            guard !isExcludedIPv4(ip), !seen.contains(ip) else { continue }
             seen.append(ip)
 
             let name = String(cString: current.pointee.ifa_name)
@@ -118,11 +303,28 @@ enum DirectNetwork {
     }
 
     static func shareURL(ip: String, port: UInt16, token: String) -> String {
-        "http://\(ip):\(port)/?token=\(token)"
+        if DirectNetworkConfig.isShortToken(token) {
+            return "http://\(ip):\(port)/t/\(token)"
+        }
+        return "http://\(ip):\(port)/?token=\(token)"
+    }
+
+    static func qrURL(ip: String, port: UInt16, token: String) -> String {
+        if DirectNetworkConfig.isShortToken(token) {
+            return "HTTP://\(ip):\(port)/T/\(token)"
+        }
+        return shareURL(ip: ip, port: port, token: token)
     }
 
     static func baseURL(ip: String, port: UInt16) -> String {
         "http://\(ip):\(port)"
+    }
+
+    static func isExcludedIPv4(_ ip: String) -> Bool {
+        ip.hasPrefix("127.") ||
+        ip.hasPrefix("169.254.") ||
+        ip.hasPrefix("198.18.") ||
+        ip.hasPrefix("198.19.")
     }
 
     static func stripPort(_ authority: String) -> String {

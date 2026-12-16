@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { displayModeControls, windowsDisplayModes } from './display-mode.js';
+import { displayModeControls, getDisplayModeVersion, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
 import { t } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
@@ -19,6 +19,24 @@ function el(tag, text, css) {
   if (text) n.textContent = text;
   if (css) n.className = css;
   return n;
+}
+
+function rowIconSvg(d) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.75');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', d);
+  svg.append(path);
+  return svg;
 }
 
 function segmentedField(parent, label, choices, selected, onChange) {
@@ -57,7 +75,6 @@ function selectField(parent, label, choices, selected, onChange) {
 export function installPanels({
   panel,
   toolbar,
-  stage,
   zoom,
   touchViewer,
   phoneViewer = false,
@@ -82,13 +99,17 @@ export function installPanels({
   scheduleHide,
   clearHideTimer,
   onHostUpdate,
+  onCodecChange,
   showToast,
+  restoreStageFocus,
 }) {
   const content = $('panelContent');
   let activeTrigger = null;
   let statTimer = null;
   let streamUpdates = Promise.resolve();
   let disposeModes = () => {};
+  let syncDataSaverUi = null;
+  let syncOpenDisplayPanel = null;
   let creatingVirtualDisplay = false;
 
   let update = null;
@@ -156,7 +177,7 @@ export function installPanels({
     panel.close();
   }
 
-  function openPanel(title, trigger) {
+  function openPanel(title, trigger, kind = '') {
     if (!getPrefs() || !getDisplay()) return false;
     if (panel.open && activeTrigger === trigger) {
       closePanel();
@@ -166,7 +187,11 @@ export function installPanels({
     clearInterval(statTimer);
     input.releaseAll();
     disposeModes();
+    syncDataSaverUi = null;
+    syncOpenDisplayPanel = null;
     content.replaceChildren();
+    if (kind) panel.dataset.kind = kind;
+    else delete panel.dataset.kind;
     panel.setAttribute('aria-label', title);
     activeTrigger = trigger || null;
     if (activeTrigger) activeTrigger.setAttribute('aria-expanded', 'true');
@@ -176,13 +201,19 @@ export function installPanels({
   }
 
   panel.addEventListener('close', () => {
+    if (panel.open) return;
+    delete panel.dataset.kind;
     disposeModes();
+    syncDataSaverUi = null;
+    syncOpenDisplayPanel = null;
     clearInterval(statTimer);
+    const trigger = activeTrigger;
     if (activeTrigger) {
       activeTrigger.setAttribute('aria-expanded', 'false');
       activeTrigger = null;
     }
-    stage.focus({ preventScroll: true });
+    restoreStageFocus?.(panel);
+    if (trigger) restoreStageFocus?.(trigger);
     scheduleHide();
   });
   document.addEventListener('pointerdown', (e) => {
@@ -197,8 +228,8 @@ export function installPanels({
     }
   });
 
-  $('displayButton').onclick = async () => {
-    if (!openPanel(t('toolbar.display'), $('displayButton'))) return;
+  async function openDisplayPanel(trigger = $('displayButton')) {
+    if (!openPanel(t('toolbar.display'), trigger, 'display')) return;
     const listBox = el('div', null, 'displaySection');
     content.append(listBox);
 
@@ -210,7 +241,7 @@ export function installPanels({
     };
 
     const renderDisplayList = (hostData) => {
-      const nodes = [el('div', t('panel.displays'), 'sectionLabel first')];
+      const nodes = [];
       const activeDisplay = getDisplay();
       for (const d of hostData.displays || []) {
         const isCurrent = d.id === activeDisplay?.id;
@@ -218,16 +249,14 @@ export function installPanels({
         const main = el('button', null, 'displayRowMain');
         main.type = 'button';
         main.disabled = isCurrent;
-        main.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
-        const check = el('span', isCurrent ? '✓' : '', 'rowCheck');
-        check.setAttribute('aria-hidden', 'true');
+        if (isCurrent) main.setAttribute('aria-current', 'true');
         const info = el('span', null, 'rowInfo');
         const scaleText = Number((d.pixelWidth / d.width).toFixed(2)) + '×';
         info.append(
           el('span', d.name, 'rowTitle'),
           el('span', `${d.width} × ${d.height} · ${scaleText}`, 'rowMeta'),
         );
-        main.append(check, info);
+        main.append(info);
         main.onclick = () => {
           if (d.id === getDisplay()?.id) return;
           closePanel();
@@ -235,14 +264,6 @@ export function installPanels({
         };
 
         const actions = el('div', null, 'displayRowActions');
-        const link = el('a', '↗', 'rowIconBtn');
-        link.href = '/display/' + encodeURIComponent(d.id);
-        link.target = '_blank';
-        link.rel = 'noopener';
-        link.title = t('panel.openNewTab');
-        link.setAttribute('aria-label', t('panel.openNamedNewTab', { name: d.name }));
-        actions.append(link);
-
         if (d.isVirtual && Boolean(hostData.consolidate) && hostData.platform === 'macos') {
           // Desktop | Extra: converts this virtual display in place.
           const current = d.id === 'tailremote-session' ? 'desktop' : 'extra';
@@ -279,11 +300,12 @@ export function installPanels({
           actions.append(kinds);
         }
         if (d.isVirtual) {
-          const remove = el('button', '×', 'rowIconBtn danger');
+          const remove = el('button', null, 'rowIconBtn danger');
           remove.type = 'button';
           const removeLabel = d.id === 'tailremote-session' ? t('panel.removeVirtualDesktop') : t('panel.removeVirtual');
           remove.title = removeLabel;
           remove.setAttribute('aria-label', removeLabel);
+          remove.append(rowIconSvg('M4.5 4.5l7 7M11.5 4.5l-7 7'));
           remove.onclick = async () => {
             clearDisplayError();
             remove.disabled = true;
@@ -310,6 +332,15 @@ export function installPanels({
           };
           actions.append(remove);
         }
+
+        const link = el('a', null, 'rowIconBtn');
+        link.href = '/display/' + encodeURIComponent(d.id);
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.title = t('panel.openNewTab');
+        link.setAttribute('aria-label', t('panel.openNamedNewTab', { name: d.name }));
+        link.append(rowIconSvg('M5.5 4.5h6v6M11.5 4.5l-7 7'));
+        actions.append(link);
         row.append(main, actions);
         nodes.push(row);
       }
@@ -365,11 +396,7 @@ export function installPanels({
                 }, 1000)
               : null;
           try {
-            const created = await api('/api/displays', 'POST', {
-              width: screen.width,
-              height: screen.height,
-              hiDPI: window.devicePixelRatio >= 1.5,
-            });
+            const created = await api('/api/displays', 'POST', viewerMatchTarget(hostData.platform));
             if (!isSelectionCurrent(creationGeneration)) return;
             await selectDisplay(created, true, creationGeneration);
           } catch (error) {
@@ -399,21 +426,42 @@ export function installPanels({
       const generation = getSelectionGeneration();
       const modeChanged = (updated, applied) => {
         if (!isSelectionCurrent(generation) || getDisplay()?.id !== updated.id) return;
+        const currentHost = getHost();
+        if (currentHost?.displays) {
+          setHost({
+            ...currentHost,
+            displays: currentHost.displays.map((d) => (d.id === updated.id ? updated : d)),
+          });
+        }
         setDisplay(updated);
         refreshBadges();
         if (!touchViewer && getPrefs()) zoom.setViewMode(getPrefs().view);
-        const activeMeta = listBox.querySelector('.displayRow.active .rowMeta');
-        if (activeMeta) {
-          const scaleText = Number((updated.pixelWidth / updated.width).toFixed(2)) + '×';
-          activeMeta.textContent = `${updated.width} × ${updated.height} · ${scaleText}`;
+        if (listBox.isConnected) {
+          const activeMeta = listBox.querySelector('.displayRow.active .rowMeta');
+          if (activeMeta) {
+            const scaleText = Number((updated.pixelWidth / updated.width).toFixed(2)) + '×';
+            activeMeta.textContent = `${updated.width} × ${updated.height} · ${scaleText}`;
+          }
+        } else if (applied) {
+          syncOpenDisplayPanel?.(updated);
         }
-        if (applied && (getHost().platform === 'windows' || !getCurrent()?.id)) return connect();
+        const connState = getCurrent()?.pc?.connectionState;
+        if (applied && (updated.reconnectRequired || !getCurrent()?.id || connState === 'failed' || connState === 'disconnected' || connState === 'closed')) return connect();
       };
       if (hostData.platform === 'windows') {
         disposeModes = windowsDisplayModes(modeHost, getDisplay(), modeChanged, () => getCurrent()?.id);
       } else {
         disposeModes = displayModeControls(modeHost, getDisplay().id, modeChanged, hostData);
       }
+    };
+    syncOpenDisplayPanel = (updated) => {
+      if (!listBox.isConnected || getDisplay()?.id !== updated.id) return;
+      const activeMeta = listBox.querySelector('.displayRow.active .rowMeta');
+      if (activeMeta) {
+        const scaleText = Number((updated.pixelWidth / updated.width).toFixed(2)) + '×';
+        activeMeta.textContent = `${updated.width} × ${updated.height} · ${scaleText}`;
+      }
+      if (!modeHost?.querySelector('fieldset:disabled')) renderModeControls(getHost());
     };
     if (!touchViewer || showModes) {
       content.append(el('div', null, 'panelDivider'));
@@ -452,16 +500,17 @@ export function installPanels({
       ]);
     const initialSignature = listSignature(hostSnapshot);
 
+    const statusVersion = getDisplayModeVersion();
     let latestHost;
     try {
       latestHost = await api('/api/status');
-      if (!isSelectionCurrent(generation)) return;
+      if (!isSelectionCurrent(generation) || !listBox.isConnected) return;
+      if (statusVersion !== getDisplayModeVersion() || modeHost?.querySelector('fieldset:disabled')) return;
       setHost(latestHost);
     } catch (error) {
       if (listBox.isConnected) listBox.append(el('p', error.message, 'sub'));
       return;
     }
-    if (!listBox.isConnected) return;
     const prevDisplay = getDisplay();
     if (!prevDisplay) return;
     const latestDisplay = (latestHost.displays || []).find((d) => d.id === prevDisplay.id);
@@ -481,44 +530,63 @@ export function installPanels({
     if (listSignature(latestHost) !== initialSignature) {
       renderDisplayList(latestHost);
     }
-    if (displayChanged && !modeHost?.querySelector('fieldset:disabled')) {
+    if (displayChanged) {
       renderModeControls(latestHost);
     }
-  };
+  }
+  $('displayButton').onclick = () => openDisplayPanel($('displayButton'));
 
   function preference(key, value) {
     const prefs = getPrefs();
     if (prefs[key] === value) return;
     prefs[key] = value;
+    if (key === 'codec') onCodecChange?.();
     save();
     refreshBadges();
     connect();
   }
 
+  function updateLiveStream(payload) {
+    const session = getCurrent();
+    streamUpdates = streamUpdates.then(async () => {
+      if (getCurrent() !== session) return;
+      await applyLiveStream(payload);
+    });
+  }
+
+  async function applyLiveStream(payload) {
+    const current = getCurrent();
+    if (current?.id) {
+      try {
+        await api('/api/sessions/' + encodeURIComponent(current.id) + '/stream', 'POST', payload);
+        return;
+      } catch {
+      }
+    }
+    if (current !== getCurrent()) return;
+    connect();
+  }
+
+  function setDataSaver(enabled) {
+    const currentPrefs = getPrefs();
+    if (!currentPrefs) return;
+    currentPrefs.dataSaver = Boolean(enabled);
+    const mode = streamMode(currentPrefs);
+    currentPrefs.fps = mode.fps;
+    save();
+    refreshBadges();
+    syncDataSaverUi?.(currentPrefs.dataSaver);
+    updateLiveStream({
+      fps: mode.fps,
+      updateBitrate: true,
+      maxBitrateMbps: mode.maxBitrateMbps,
+    });
+  }
+
   $('qualityButton').onclick = () => {
     if (!openPanel(t('toolbar.stream'), $('qualityButton'))) return;
     const prefs = getPrefs();
-    function updateLiveStream(payload) {
-      const session = getCurrent();
-      streamUpdates = streamUpdates.then(async () => {
-        if (getCurrent() !== session) return;
-        await applyLiveStream(payload);
-      });
-    }
-    async function applyLiveStream(payload) {
-      const current = getCurrent();
-      if (current?.id) {
-        try {
-          await api('/api/sessions/' + encodeURIComponent(current.id) + '/stream', 'POST', payload);
-          return;
-        } catch {
-          // Fall back to reconnect if the session closed mid-update.
-        }
-      }
-      if (current !== getCurrent()) return;
-      connect();
-    }
-    segmentedField(
+    const modeRow = segmentedField(
       content,
       t('panel.streamMode'),
       [
@@ -526,21 +594,13 @@ export function installPanels({
         ['saver', t('panel.dataSaver')],
       ],
       prefs.dataSaver ? 'saver' : 'auto',
-      (value) => {
-        const currentPrefs = getPrefs();
-        if (!currentPrefs) return;
-        currentPrefs.dataSaver = value === 'saver';
-        const mode = streamMode(currentPrefs);
-        currentPrefs.fps = mode.fps;
-        save();
-        refreshBadges();
-        updateLiveStream({
-          fps: mode.fps,
-          updateBitrate: true,
-          maxBitrateMbps: mode.maxBitrateMbps,
-        });
-      },
+      (value) => setDataSaver(value === 'saver'),
     );
+    const modeButtons = [...modeRow.querySelectorAll('.segmented button')];
+    syncDataSaverUi = (isSaver) => {
+      if (modeButtons[0]) modeButtons[0].setAttribute('aria-pressed', String(!isSaver));
+      if (modeButtons[1]) modeButtons[1].setAttribute('aria-pressed', String(Boolean(isSaver)));
+    };
     content.append(el('p', t('panel.streamModeDesc'), 'sub'));
     segmentedField(
       content,
@@ -558,6 +618,15 @@ export function installPanels({
         refreshHud();
       },
     );
+    if (getHost()?.platform === 'windows') {
+      const cadBtn = el('button', t('panel.sendCad'), 'panelActionBtn');
+      cadBtn.type = 'button';
+      cadBtn.onclick = () => {
+        input?.sendSas?.();
+        closePanel();
+      };
+      content.append(cadBtn);
+    }
     const details = el('details');
     const summary = el('summary', t('panel.advanced'));
     details.append(summary);
@@ -764,5 +833,5 @@ export function installPanels({
     if (current) readReceiver(current).catch((error) => (receiver.textContent = error.message));
   };
 
-  return { closePanel, refreshUpdate };
+  return { closePanel, openDisplayPanel, refreshUpdate, setDataSaver };
 }

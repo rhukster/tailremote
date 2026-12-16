@@ -1,3 +1,4 @@
+import CTailRTC
 import Darwin
 import Foundation
 import Network
@@ -9,21 +10,16 @@ import os
 final class HTTPTransferPacer: @unchecked Sendable {
     static let shared = HTTPTransferPacer()
 
-    static let initialYieldCapBytesPerSec: UInt64 = 2 * 1024 * 1024
-    static let minYieldCapBytesPerSec: UInt64 = 512 * 1024
-    static let maxYieldCapBytesPerSec: UInt64 = 32 * 1024 * 1024
-    static let decreaseCooldownNs: UInt64 = 500_000_000
-    static let recoveryDelayNs: UInt64 = 2_000_000_000
-    static let recoveryStepIntervalNs: UInt64 = 1_000_000_000
-    static let maxBurstNs: UInt64 = 20_000_000
-    static let maxSingleWaitNs: UInt64 = 250_000_000
+    static let initialYieldCapBytesPerSec: UInt64 = TR_PACER_INITIAL_BYTES_PER_SEC
+    static let minYieldCapBytesPerSec: UInt64 = TR_PACER_MIN_BYTES_PER_SEC
+    static let decreaseCooldownNs: UInt64 = TR_PACER_COOLDOWN_NS
+    static let recoveryStepIntervalNs: UInt64 = TR_PACER_RECOVERY_STEP_NS
+    static let maxSingleWaitNs: UInt64 = TR_PACER_MAX_WAIT_NS
 
     private struct State {
         var activeSessions: Int = 0
         var capBytesPerSec: UInt64 = 0
-        var lastCongestionNs: UInt64 = 0
-        var lastAdjustNs: UInt64 = 0
-        var nextAllowedNs: UInt64 = 0
+        var clock = tr_pacer_clock_t()
     }
 
     private let nowNs: @Sendable () -> UInt64
@@ -48,7 +44,7 @@ final class HTTPTransferPacer: @unchecked Sendable {
             }
             if s.activeSessions == 0 {
                 s.capBytesPerSec = 0
-                s.nextAllowedNs = 0
+                s.clock = tr_pacer_clock_t()
             }
         }
     }
@@ -57,14 +53,7 @@ final class HTTPTransferPacer: @unchecked Sendable {
         let now = nowNs()
         state.withLock { s in
             guard s.activeSessions > 0 else { return }
-            s.lastCongestionNs = now
-            if s.capBytesPerSec == 0 {
-                s.capBytesPerSec = Self.initialYieldCapBytesPerSec
-                s.lastAdjustNs = now
-            } else if now >= s.lastAdjustNs && (now - s.lastAdjustNs) >= Self.decreaseCooldownNs {
-                s.capBytesPerSec = max(Self.minYieldCapBytesPerSec, s.capBytesPerSec / 2)
-                s.lastAdjustNs = now
-            }
+            s.capBytesPerSec = tr_pacer_congest(&s.clock, s.capBytesPerSec, now)
         }
     }
 
@@ -72,33 +61,7 @@ final class HTTPTransferPacer: @unchecked Sendable {
         guard bytes > 0 else { return 0 }
         return state.withLock { s in
             guard s.capBytesPerSec > 0 else { return 0 }
-            let now = nowNs()
-            let recoveryStart = s.lastCongestionNs &+ Self.recoveryDelayNs
-            if now >= recoveryStart {
-                let base = max(s.lastAdjustNs, recoveryStart &- Self.recoveryStepIntervalNs)
-                if now >= base {
-                    let steps = (now - base) / Self.recoveryStepIntervalNs
-                    if steps > 0 {
-                        for _ in 0..<steps {
-                            s.capBytesPerSec += s.capBytesPerSec / 2
-                            if s.capBytesPerSec >= Self.maxYieldCapBytesPerSec {
-                                s.capBytesPerSec = 0
-                                s.nextAllowedNs = 0
-                                return 0
-                            }
-                        }
-                        s.lastAdjustNs = base &+ steps &* Self.recoveryStepIntervalNs
-                    }
-                }
-            }
-            let cap = s.capBytesPerSec
-            let (prod, overflow) = UInt64(bytes).multipliedReportingOverflow(by: 1_000_000_000)
-            let slotNs = overflow ? Self.maxSingleWaitNs : (prod / cap)
-            let floorNs = now > Self.maxBurstNs ? (now - Self.maxBurstNs) : 0
-            let base = max(floorNs, s.nextAllowedNs)
-            let next = base &+ slotNs
-            s.nextAllowedNs = next
-            return next > now ? next : 0
+            return tr_pacer_reserve(&s.clock, &s.capBytesPerSec, nowNs(), UInt64(bytes))
         }
     }
 
@@ -115,7 +78,7 @@ final class HTTPTransferPacer: @unchecked Sendable {
             let now = nowNs()
             if now >= target || currentCapBytesPerSec == 0 { return }
             let waitNs = min(Self.maxSingleWaitNs, target - now)
-            if waitNs < 1_000_000 { return }
+            if waitNs < TR_PACER_MIN_WAIT_NS { return }
             try await Task.sleep(nanoseconds: waitNs)
         }
     }

@@ -22,6 +22,9 @@ struct TSAccess: Sendable {
         }
 
         static let reconnecting = AccessError("Tailscale is reconnecting...", isTransient: true)
+        static let tunRequired = AccessError(
+            "Tailscale userspace networking (TUN=false) is not supported. Enable Tailscale TUN mode (or use Tailscale.app), or use Direct Network."
+        )
     }
 
     struct ValidatedStatus: Sendable {
@@ -117,6 +120,7 @@ struct TSAccess: Sendable {
 
     private struct State {
         let BackendState: String
+        let TUN: Bool?
         let `Self`: Node?
         let Peer: [String: Node]?
         let CertDomains: [String]?
@@ -127,6 +131,7 @@ struct TSAccess: Sendable {
                 throw AccessError("Unexpected Tailscale status output.")
             }
             self.BackendState = backendState
+            self.TUN = JSONObject.bool(dict, "TUN")
             self.`Self` = (dict["Self"] as? [String: Any]).flatMap(Node.init(dictionary:))
             if let rawPeers = dict["Peer"] as? [String: Any] {
                 var parsed: [String: Node] = [:]
@@ -143,6 +148,7 @@ struct TSAccess: Sendable {
 
     static let defaultCandidatePaths = [
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/Applications/Tailscale.localized/Tailscale.app/Contents/MacOS/Tailscale",
         "/opt/homebrew/bin/tailscale",
         "/usr/local/bin/tailscale"
     ]
@@ -186,54 +192,78 @@ struct TSAccess: Sendable {
         return Link(hostIPs: hostIPs, viewer: viewer)
     }
 
-    static func link(from clientIP: String?) async throws -> Link {
-        try await Task.detached(priority: .userInitiated) {
-            let state = try status(executable())
-            guard let own = state.Self, let ips = own.TailscaleIPs, !ips.isEmpty else {
-                throw AccessError("Tailscale address unavailable.")
-            }
-            guard let clientIP, own.TailscaleIPs?.contains(clientIP) != true else {
-                throw PlatformError("This is your own Mac. Choose another desktop from the TailRemote menu.", status: 409)
-            }
-            guard let viewer = state.Peer?.values.first(where: { $0.TailscaleIPs?.contains(clientIP) == true }) else {
-                throw AccessError("Could not identify the viewing device on Tailscale.")
-            }
-            let hostIPs = ips.filter { !$0.contains(":") } + ips.filter { $0.contains(":") }
-            return Link(hostIPs: hostIPs, viewer: viewer)
-        }.value
+    static func linkSync(from clientIP: String?) throws -> Link {
+        let state = try status(executable())
+        guard let own = state.Self, let ips = own.TailscaleIPs, !ips.isEmpty else {
+            throw AccessError("Tailscale address unavailable.")
+        }
+        guard let clientIP, own.TailscaleIPs?.contains(clientIP) != true else {
+            throw PlatformError("This is your own Mac. Choose another desktop from the TailRemote menu.", status: 409)
+        }
+        guard let viewer = state.Peer?.values.first(where: { $0.TailscaleIPs?.contains(clientIP) == true }) else {
+            throw AccessError("Could not identify the viewing device on Tailscale.")
+        }
+        let hostIPs = ips.filter { !$0.contains(":") } + ips.filter { $0.contains(":") }
+        return Link(hostIPs: hostIPs, viewer: viewer)
     }
 
-    private actor PathCache {
+    static func link(from clientIP: String?, completion: @escaping @Sendable (Result<Link, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            completion(Result { try linkSync(from: clientIP) })
+        }
+    }
+
+    private final class PathCache: @unchecked Sendable {
+        private let lock = NSLock()
         private var fetchedAt: Date = .distantPast
+        private var refreshing = false
         private var paths: [String: String] = [:]
 
-        func path(for viewerID: String) async -> String? {
+        func path(for viewerID: String, fallback: String?) -> String? {
             let now = Date()
-            if now.timeIntervalSince(fetchedAt) >= 5 {
-                if let nodes = try? await TSAccess.peers() {
-                    var next: [String: String] = [:]
-                    for node in nodes {
-                        if let path = node.networkPath { next[node.ID] = path }
+            let (cached, shouldRefresh) = lock.withLock { () -> (String?, Bool) in
+                let hit = paths[viewerID]
+                if !refreshing && now.timeIntervalSince(fetchedAt) >= 5 {
+                    refreshing = true
+                    return (hit, true)
+                }
+                return (hit, false)
+            }
+            if shouldRefresh {
+                DispatchQueue.global(qos: .utility).async {
+                    let nodes = try? TSAccess.peersSync()
+                    self.lock.withLock {
+                        if let nodes {
+                            var next: [String: String] = [:]
+                            for node in nodes {
+                                if let path = node.networkPath { next[node.ID] = path }
+                            }
+                            self.paths = next
+                        }
+                        self.fetchedAt = Date()
+                        self.refreshing = false
                     }
-                    paths = next
-                    fetchedAt = Date()
                 }
             }
-            return paths[viewerID]
+            return cached ?? fallback
         }
     }
 
     private static let pathCache = PathCache()
 
-    static func connectionPath(for viewerID: String) async -> String? {
-        await pathCache.path(for: viewerID)
+    static func connectionPath(for viewerID: String, fallback: String? = nil) -> String? {
+        pathCache.path(for: viewerID, fallback: fallback)
     }
 
-    static func peers() async throws -> [Node] {
-        try await Task.detached(priority: .utility) {
-            let state = try status(executable())
-            return Array((state.Peer ?? [:]).values)
-        }.value
+    static func peersSync() throws -> [Node] {
+        let state = try status(executable())
+        return Array((state.Peer ?? [:]).values)
+    }
+
+    static func peers(completion: @escaping @Sendable (Result<[Node], Error>) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            completion(Result { try peersSync() })
+        }
     }
 
     static func validateStatus(data: Data) throws -> ValidatedStatus {
@@ -243,6 +273,9 @@ struct TSAccess: Sendable {
         }
         guard state.BackendState == "Running" else {
             throw AccessError("Connect to Tailscale.")
+        }
+        guard state.TUN != false else {
+            throw AccessError.tunRequired
         }
         guard let node = state.Self, let addresses = node.TailscaleIPs,
               !addresses.isEmpty, let url = node.url, let host = url.host else {
@@ -263,26 +296,89 @@ struct TSAccess: Sendable {
         )
     }
 
+    enum ServeRouteState: Equatable {
+        case alreadyConfigured
+        case needsConfigure
+    }
+
+    private static func isOwnServeWebEntry(_ value: Any, localPort: UInt16) -> Bool {
+        guard let webEntry = value as? [String: Any],
+              let handlers = webEntry["Handlers"] as? [String: Any],
+              handlers.count == 1,
+              let rootHandler = handlers["/"] as? [String: Any],
+              rootHandler["Path"] == nil,
+              rootHandler["Text"] == nil,
+              let proxy = rootHandler["Proxy"] as? String else {
+            return false
+        }
+        return proxy == "http://127.0.0.1:\(localPort)" || proxy == "http://localhost:\(localPort)"
+    }
+
+    static func evaluateServeConfig(
+        _ config: [String: Any],
+        authority: String,
+        remotePort: Int = remotePort,
+        localPort: UInt16 = localPort
+    ) throws -> ServeRouteState {
+        let portKey = String(remotePort)
+        let portSuffix = ":\(remotePort)"
+        if let allowFunnel = config["AllowFunnel"] as? [String: Any] {
+            for key in allowFunnel.keys where key.hasSuffix(portSuffix) {
+                if JSONObject.bool(allowFunnel, key) == true {
+                    throw AccessError("Tailscale port \(remotePort) is public. TailRemote requires a private Serve route.")
+                }
+            }
+        }
+        let tcpMap = config["TCP"] as? [String: Any]
+        let rawTCP = tcpMap?[portKey]
+        let tcpExists = rawTCP != nil
+        let tcpIsHTTPS = (rawTCP as? [String: Any]).flatMap { JSONObject.bool($0, "HTTPS") } == true
+
+        if tcpExists && !tcpIsHTTPS {
+            throw AccessError("Tailscale port \(remotePort) already serves a different application.")
+        }
+
+        let webMap = config["Web"] as? [String: Any] ?? [:]
+        var portWebCount = 0
+        var hasCurrentAuthority = false
+        var allPortWebEntriesAreOurs = true
+
+        for (key, value) in webMap where key.hasSuffix(portSuffix) {
+            portWebCount += 1
+            if key == authority {
+                hasCurrentAuthority = true
+            }
+            if !isOwnServeWebEntry(value, localPort: localPort) {
+                allPortWebEntriesAreOurs = false
+            }
+        }
+
+        if portWebCount == 0 {
+            if tcpExists {
+                throw AccessError("Tailscale port \(remotePort) already serves a different application.")
+            }
+            return .needsConfigure
+        }
+
+        guard allPortWebEntriesAreOurs else {
+            throw AccessError("Tailscale port \(remotePort) already serves a different application.")
+        }
+
+        if tcpIsHTTPS && hasCurrentAuthority {
+            return .alreadyConfigured
+        }
+        return .needsConfigure
+    }
+
     private static func configure() throws -> TSAccess {
-        let cli = try executable()
+        try configure(cli: executable())
+    }
+
+    static func configure(cli: String) throws -> TSAccess {
         let validated = try validateStatus(data: run(cli, ["status", "--json"]))
         let authority = "\(validated.host):\(remotePort)"
         let config = try JSONObject.decode(run(cli, ["serve", "status", "--json"]))
-        let allowFunnel = config["AllowFunnel"] as? [String: Any]
-        guard (allowFunnel.flatMap { JSONObject.bool($0, authority) }) != true else {
-            throw AccessError("Tailscale port \(remotePort) is public. TailRemote requires a private Serve route.")
-        }
-        let tcpMap = config["TCP"] as? [String: Any]
-        if let tcp = tcpMap?[String(remotePort)] as? [String: Any] {
-            let webMap = config["Web"] as? [String: Any]
-            let webEntry = webMap?[authority] as? [String: Any]
-            let handlers = webEntry?["Handlers"] as? [String: Any]
-            let rootHandler = handlers?["/"] as? [String: Any]
-            let proxy = rootHandler?["Proxy"] as? String
-            guard JSONObject.bool(tcp, "HTTPS") == true, proxy == localURL.absoluteString else {
-                throw AccessError("Tailscale port \(remotePort) already serves a different application.")
-            }
-        } else {
+        if try evaluateServeConfig(config, authority: authority) == .needsConfigure {
             _ = try run(cli, ["serve", "--bg", "--https=\(remotePort)", localURL.absoluteString])
         }
         return TSAccess(url: validated.url, addresses: validated.addresses, peers: validated.peers)

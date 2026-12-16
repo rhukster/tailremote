@@ -37,21 +37,7 @@ typedef struct {
     bool y_invert;
 } tr_frame_t;
 
-typedef struct {
-    bool visible;
-    int32_t x;
-    int32_t y;
-    int32_t hot_x;
-    int32_t hot_y;
-    int32_t width;
-    int32_t height;
-    const uint8_t *rgba;    /* optional RGBA8888 bitmap when shape changes */
-    size_t rgba_size;
-    uint64_t shape_seq;
-} tr_cursor_t;
-
 typedef void (*tr_frame_cb)(const tr_frame_t *frame, void *userdata);
-typedef void (*tr_cursor_cb)(const tr_cursor_t *cursor, void *userdata);
 
 typedef struct tr_capture tr_capture_t;
 
@@ -67,8 +53,7 @@ int tr_capture_remove_headless(const char *name);
 
 /* Create a Wayland capture session targeting display_id (NULL/"" = primary or first output). */
 tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
-                                tr_frame_cb on_frame, tr_cursor_cb on_cursor,
-                                void *userdata);
+                                tr_frame_cb on_frame, void *userdata);
 
 int tr_capture_start(tr_capture_t *cap);
 void tr_capture_stop(tr_capture_t *cap);

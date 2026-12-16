@@ -167,14 +167,16 @@ bool configureServe(const Tailnet& net, std::string& err, TailnetErrKind* kindOu
         err = msg;
         return false;
     };
-    if (config["AllowFunnel"][net.authority].boolean(false))
-        return failFatal("Port 7443 has public Funnel access enabled");
-    const std::string target = "http://127.0.0.1:17581";
-    if (auto webEntry = config["Web"][net.authority]; webEntry.isObject()) {
-        if (webEntry["Handlers"]["/"].str("Proxy") == target) return true;
-        return failFatal("Tailscale port 7443 is already in use");
+    switch (evaluateServeConfig(config, net.authority)) {
+        case ServeRouteState::AlreadyConfigured:
+            return true;
+        case ServeRouteState::PublicFunnel:
+            return failFatal("Port 7443 has public Funnel access enabled");
+        case ServeRouteState::Conflict:
+            return failFatal("Tailscale port 7443 already serves a different application.");
+        case ServeRouteState::NeedsConfigure:
+            break;
     }
-    if (config["TCP"].contains("7443")) return failFatal("Port 7443 is occupied");
     if (net.certDomains.empty())
         return failFatal("Enable MagicDNS and HTTPS Certificates in your Tailscale Admin Console (https://login.tailscale.com/admin/dns).");
     std::string ignored;

@@ -1,13 +1,23 @@
 #include "I18n.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
+#include <cstring>
 
 namespace tv::i18n {
 namespace {
 
 constexpr int kLangCount = 9;
+constexpr size_t kKeyCount = static_cast<size_t>(Key::Count);
+constexpr size_t kLocalizedCount = static_cast<size_t>(Key::DirectStatusNoInterface);
+
 constexpr std::array<const char*, kLangCount> kLangCodes = {
     "en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt"
 };
@@ -16,7 +26,7 @@ int langIndex(std::string_view code) {
     for (int i = 0; i < kLangCount; ++i) {
         if (code == kLangCodes[i]) return i;
     }
-    return 0; // fallback en
+    return 0;
 }
 
 std::string toLowerAscii(std::string_view s) {
@@ -26,822 +36,876 @@ std::string toLowerAscii(std::string_view s) {
     return out;
 }
 
-using Table = std::array<const char*, static_cast<size_t>(Key::Count)>;
+const char* matchLangTag(std::string_view lower, bool includeUnderscore) {
+    if (lower.starts_with("zh-hant") || lower.starts_with("zh-tw") ||
+        lower.starts_with("zh-hk") || lower.starts_with("zh-mo") ||
+        (includeUnderscore && (lower.starts_with("zh_hant") || lower.starts_with("zh_tw") || lower.starts_with("zh_hk"))))
+        return "zh-Hant";
+    if (lower.starts_with("zh")) return "zh-Hans";
+    if (lower.starts_with("ja")) return "ja";
+    if (lower.starts_with("ko")) return "ko";
+    if (lower.starts_with("de")) return "de";
+    if (lower.starts_with("fr")) return "fr";
+    if (lower.starts_with("es")) return "es";
+    if (lower.starts_with("pt")) return "pt";
+    if (lower.starts_with("en")) return "en";
+    return nullptr;
+}
 
-constexpr Table kEn = {
-    "TailRemote",
-    "Open TailRemote",
-    "Check for Updates…",
-    "Quit",
-    "Starting…",
-    "Offline",
-    "No display",
-    "Ready",
-    "{n} connected",
-    "Share This PC",
-    "This PC",
-    "Starting the Windows host…",
-    "Waiting for the Windows host…",
-    "Scan with your phone, or copy the link",
-    "Connecting to Tailscale…",
-    "Connect or enable a display to share this PC.",
-    "Copy Link",
-    "Copied",
-    "Direct Network",
-    "Also allow Wi-Fi, EasyTier, NetBird, or WireGuard",
-    "All interfaces active · choose an address to share",
-    "Click to change port",
-    "Direct Network Port",
-    "1024–65535 (excluding 7443 and 17581)",
-    "Apply",
-    "Reset share link and passcode",
-    "Port must be between 1024 and 65535 (excluding 7443 and 17581).",
-    "My Devices",
-    "Looking for devices…",
-    "No other devices yet. Open TailRemote on another computer.",
-    "Online",
-    "Last seen online",
-    "Connect",
-    "Connected",
-    "Show",
-    "Connect to {name}, online",
-    "Connect to {name}, last seen online",
-    "Remote unlock",
-    "Allow streaming and unlocking the Windows lock screen and UAC prompts",
-    "Launch at login",
-    "Follow System",
-    "Check for Updates…",
-    "Update Available",
-    "You're Up to Date",
-    "TailRemote {version} is currently the latest version.",
-    "Downloading update…",
-    "Verifying update…",
-    "Installing update…",
-    "Add Virtual Display",
-    "Remove Virtual Display",
-    "Install Virtual Display",
-    "Install the free virtual display component to create a screen matched to your remote device.",
-    "Install",
-    "Cancel",
-    "Downloading Virtual Display Driver…",
-    "Verifying SHA-256 and signature…",
-    "Installing driver (approve UAC prompt)…",
-    "Fast, private remote desktop for Windows",
-    "Allow remote unlock & UAC control (Recommended)",
-    "Create desktop shortcut",
-    "Change…",
-    "Privacy & Terms",
-    "Install",
-    "Installing TailRemote…",
-    "TailRemote is installed",
-    "Open TailRemote",
-    "Uninstall TailRemote",
-    "Remove TailRemote, its background service, and firewall rule from this PC.",
-    "Uninstall",
-    "Removing TailRemote…",
-    "TailRemote has been removed.",
-    "Close",
-    "Enable HTTPS Certificates in Tailscale Admin",
-    "Open Console",
-    "Copy for AI",
-    "Copied · Paste to AI",
-    "Offline",
-    "Wake",
-    "Wake packet sent via {host}",
-    "No LAN relay",
-    "Wake failed",
-    "just now",
-    "{n}m ago",
-    "{n}h ago",
-    "{n}d ago",
+constexpr char kEnBlob[] =
+    "TailRemote\0"
+    "Open TailRemote\0"
+    "Update Available (v{version})…\0"
+    "Quit\0"
+    "Starting…\0"
+    "Offline\0"
+    "No display\0"
+    "Ready\0"
+    "{n} connected\0"
+    "Share This PC\0"
+    "This PC\0"
+    "Starting the Windows host…\0"
+    "Waiting for the Windows host…\0"
+    "Scan with your phone, or copy the link\0"
+    "Connecting to Tailscale…\0"
+    "Connect or enable a display to share this PC.\0"
+    "Copy Link\0"
+    "Copied\0"
+    "Direct Network\0"
+    "Also allow Wi-Fi, EasyTier, NetBird, or WireGuard\0"
+    "All interfaces active · choose an address to share\0"
+    "Click to change port\0"
+    "Direct Network Port\0"
+    "1024–65535 (excluding 7443 and 17581)\0"
+    "Apply\0"
+    "Reset share link and passcode\0"
+    "Port must be between 1024 and 65535 (excluding 7443 and 17581).\0"
+    "My Devices\0"
+    "Looking for devices…\0"
+    "No other devices yet. Open TailRemote on another computer.\0"
+    "Online\0"
+    "Last seen online\0"
+    "Connect\0"
+    "Connected\0"
+    "Controlling this PC\0"
+    "Show\0"
+    "Connect to {name}, online\0"
+    "Connect to {name}, last seen online\0"
+    "Remote unlock\0"
+    "Allow streaming and unlocking the Windows lock screen and UAC prompts\0"
+    "Launch at login\0"
+    "Follow System\0"
+    "Check for Updates…\0"
+    "Update Available\0"
+    "You're Up to Date\0"
+    "TailRemote {version} is currently the latest version.\0"
+    "Downloading update…\0"
+    "Verifying update…\0"
+    "Installing update…\0"
+    "Add Virtual Display\0"
+    "Remove Virtual Display\0"
+    "Install Virtual Display\0"
+    "Install the free virtual display component to create a screen matched to your remote device.\0"
+    "Install\0"
+    "Cancel\0"
+    "Downloading Virtual Display Driver…\0"
+    "Verifying download…\0"
+    "Installing driver (approve UAC prompt)…\0"
+    "Fast, private remote desktop for Windows\0"
+    "Allow remote unlock & UAC control (Recommended)\0"
+    "Create desktop shortcut\0"
+    "Change…\0"
+    "Privacy & Terms\0"
+    "Install\0"
+    "Installing TailRemote…\0"
+    "TailRemote is installed\0"
+    "Open TailRemote\0"
+    "Uninstall TailRemote\0"
+    "Remove TailRemote, its background service, and firewall rule from this PC.\0"
+    "Uninstall\0"
+    "Removing TailRemote…\0"
+    "TailRemote has been removed.\0"
+    "Close\0"
+    "Enable HTTPS Certificates in Tailscale Admin\0"
+    "Open Console\0"
+    "Copy for AI\0"
+    "Copied · Paste to AI\0"
+    "Offline\0"
+    "Wake\0"
+    "Wake packet sent via {host}\0"
+    "No LAN relay\0"
+    "Wake failed\0"
+    "just now\0"
+    "{n}m ago\0"
+    "{n}h ago\0"
+    "{n}d ago\0"
+    "Enabled, but no active network connection was found.\0"
+    "Could not load devices. Press F5 to try again.\0"
+    "The clipboard is busy. Please try again.\0"
+    "Could not open the default browser.\0"
+    "Could not update launch at login. Check the host and try again.\0"
+    "Could not enable Remote unlock. Approve the administrator prompt and try again.\0"
+    "Could not disable Remote unlock. Approve the administrator prompt and try again.\0"
+    "Update Check Failed\0"
+    "Could not check for updates: {error}\0"
+    "Virtual Display Error\0"
+    "Could not set up virtual display: {error}\0"
+    "Direct network couldn’t start on this port.\0"
+    "Tailscale connection hit an unexpected issue.\0";
 
-    // English-only technical errors
-    "Enabled, but no active IPv4 network interface was found.",
-    "Could not load devices. Press F5 to try again.",
-    "The clipboard is busy. Please try again.",
-    "Could not open the default browser.",
-    "Could not update launch at login. Check the host and try again.",
-    "Could not enable Remote unlock. Approve the administrator prompt and try again.",
-    "Could not disable Remote unlock. Approve the administrator prompt and try again.",
-    "Update Check Failed",
-    "Could not check for updates: {error}",
-    "Virtual Display Error",
-    "Could not set up virtual display: {error}",
-    "Direct network couldn’t start on this port.",
-    "Tailscale connection hit an unexpected issue."
+constexpr char kZhHansBlob[] =
+    "TailRemote\0"
+    "打开 TailRemote\0"
+    "发现新版本 (v{version})…\0"
+    "退出\0"
+    "正在启动…\0"
+    "离线\0"
+    "无显示器\0"
+    "就绪\0"
+    "{n} 个已连接\0"
+    "共享此电脑\0"
+    "此电脑\0"
+    "正在启动 Windows 宿主…\0"
+    "正在等待 Windows 宿主…\0"
+    "使用手机扫码，或复制链接\0"
+    "正在连接 Tailscale…\0"
+    "请连接或启用显示器以共享此电脑。\0"
+    "复制链接\0"
+    "已复制\0"
+    "直连网络\0"
+    "也支持 Wi-Fi、EasyTier、NetBird 或 WireGuard\0"
+    "所有网卡均已生效 · 选择要分享的地址\0"
+    "点击修改端口\0"
+    "直连网络端口\0"
+    "1024–65535（不含 7443 和 17581）\0"
+    "应用\0"
+    "重置分享链接和口令\0"
+    "端口必须在 1024 到 65535 之间（不能为 7443 或 17581）。\0"
+    "我的设备\0"
+    "正在查找设备…\0"
+    "暂无其他设备。请在另一台电脑上打开 TailRemote。\0"
+    "在线\0"
+    "上次在线\0"
+    "连接\0"
+    "已连接\0"
+    "正在控制此电脑\0"
+    "切换\0"
+    "连接到 {name}，在线\0"
+    "连接到 {name}，上次在线\0"
+    "远程解锁\0"
+    "允许在 Windows 锁屏和 UAC 提示界面串流并解锁\0"
+    "开机自启\0"
+    "跟随系统\0"
+    "检查更新…\0"
+    "发现新版本\0"
+    "已是最新版本\0"
+    "当前 TailRemote {version} 已是最新版本。\0"
+    "正在下载更新…\0"
+    "正在校验更新…\0"
+    "正在安装更新…\0"
+    "添加虚拟显示器\0"
+    "移除虚拟显示器\0"
+    "安装虚拟显示器\0"
+    "安装免费的虚拟显示器组件，即可创建与远程屏幕 1:1 匹配的虚拟屏。\0"
+    "立即安装\0"
+    "取消\0"
+    "正在下载虚拟显示器驱动…\0"
+    "正在校验下载文件…\0"
+    "正在安装驱动（请批准管理员提示）…\0"
+    "轻量、私密的 Windows 远程桌面\0"
+    "允许远程解锁与 UAC 控制（推荐）\0"
+    "创建桌面快捷方式\0"
+    "更改…\0"
+    "隐私与条款\0"
+    "立即安装\0"
+    "正在安装 TailRemote…\0"
+    "TailRemote 安装完成\0"
+    "打开 TailRemote\0"
+    "卸载 TailRemote\0"
+    "从此电脑移除 TailRemote 及其后台服务与防火墙规则。\0"
+    "卸载\0"
+    "正在卸载 TailRemote…\0"
+    "TailRemote 已卸载完成。\0"
+    "关闭\0"
+    "请在 Tailscale 控制台开启 HTTPS 证书\0"
+    "打开控制台\0"
+    "复制给 AI 排错\0"
+    "已复制 · 粘贴给 AI\0"
+    "离线\0"
+    "唤醒\0"
+    "已通过 {host} 发送唤醒包\0"
+    "无同网段中继\0"
+    "唤醒失败\0"
+    "刚刚\0"
+    "{n} 分钟前\0"
+    "{n} 小时前\0"
+    "{n} 天前\0";
+
+constexpr char kZhHantBlob[] =
+    "TailRemote\0"
+    "開啟 TailRemote\0"
+    "有新版本可用 (v{version})…\0"
+    "結束\0"
+    "正在啟動…\0"
+    "離線\0"
+    "無顯示器\0"
+    "就緒\0"
+    "{n} 個已連線\0"
+    "共享此電腦\0"
+    "此電腦\0"
+    "正在啟動 Windows 主機…\0"
+    "正在等待 Windows 主機…\0"
+    "使用手機掃碼，或複製連結\0"
+    "正在連線到 Tailscale…\0"
+    "請連接或啟用顯示器以共享此電腦。\0"
+    "複製連結\0"
+    "已複製\0"
+    "直連網路\0"
+    "也支援 Wi-Fi、EasyTier、NetBird 或 WireGuard\0"
+    "所有網路介面皆已啟用 · 選擇要分享的位址\0"
+    "點擊修改連接埠\0"
+    "直連網路連接埠\0"
+    "1024–65535（不含 7443 與 17581）\0"
+    "套用\0"
+    "重設分享連結與密碼\0"
+    "連接埠必須介於 1024 與 65535 之間（不含 7443 與 17581）。\0"
+    "我的裝置\0"
+    "正在尋找裝置…\0"
+    "尚無其他裝置。請在另一部電腦上開啟 TailRemote。\0"
+    "線上\0"
+    "上次線上\0"
+    "連線\0"
+    "已連線\0"
+    "正在控制此電腦\0"
+    "切換\0"
+    "連線至 {name}，線上\0"
+    "連線至 {name}，上次線上\0"
+    "遠端解鎖\0"
+    "允許在 Windows 鎖定畫面與 UAC 提示中串流並解鎖\0"
+    "登入時啟動\0"
+    "跟隨系統\0"
+    "檢查更新…\0"
+    "有可用更新\0"
+    "已是最新版本\0"
+    "目前的 TailRemote {version} 已是最新版本。\0"
+    "正在下載更新…\0"
+    "正在驗證更新…\0"
+    "正在安裝更新…\0"
+    "新增虛擬顯示器\0"
+    "移除虛擬顯示器\0"
+    "安裝虛擬顯示器\0"
+    "安裝免費的虛擬顯示器元件，即可建立與遠端螢幕 1:1 匹配的虛擬螢幕。\0"
+    "立即安裝\0"
+    "取消\0"
+    "正在下載虛擬顯示器驅動…\0"
+    "正在驗證下載檔案…\0"
+    "正在安裝驅動（請核准系統管理員提示）…\0"
+    "輕量、私密的 Windows 遠端桌面\0"
+    "允許遠端解鎖與 UAC 控制（建議）\0"
+    "建立桌面捷徑\0"
+    "變更…\0"
+    "隱私與條款\0"
+    "立即安裝\0"
+    "正在安裝 TailRemote…\0"
+    "TailRemote 安裝完成\0"
+    "開啟 TailRemote\0"
+    "解除安裝 TailRemote\0"
+    "從此電腦移除 TailRemote 及其背景服務與防火牆規則。\0"
+    "解除安裝\0"
+    "正在移除 TailRemote…\0"
+    "TailRemote 已移除完成。\0"
+    "關閉\0"
+    "請在 Tailscale 控制台開啟 HTTPS 憑證\0"
+    "開啟控制台\0"
+    "複製給 AI 排錯\0"
+    "已複製 · 貼給 AI\0"
+    "離線\0"
+    "喚醒\0"
+    "已透過 {host} 傳送喚醒封包\0"
+    "無同網段中繼\0"
+    "喚醒失敗\0"
+    "剛剛\0"
+    "{n} 分鐘前\0"
+    "{n} 小時前\0"
+    "{n} 天前\0";
+
+constexpr char kJaBlob[] =
+    "TailRemote\0"
+    "TailRemote を開く\0"
+    "アップデートあり (v{version})…\0"
+    "終了\0"
+    "起動中…\0"
+    "オフライン\0"
+    "ディスプレイなし\0"
+    "準備完了\0"
+    "{n} 台接続中\0"
+    "この PC を共有\0"
+    "この PC\0"
+    "Windows ホストを起動中…\0"
+    "Windows ホストを待機中…\0"
+    "スマホでスキャンするかリンクをコピー\0"
+    "Tailscale に接続中…\0"
+    "この PC を共有するにはディスプレイを接続または有効にしてください。\0"
+    "リンクをコピー\0"
+    "コピー済み\0"
+    "ダイレクトネットワーク\0"
+    "Wi-Fi・EasyTier・NetBird・WireGuard でも接続可能\0"
+    "全インターフェース有効 · 共有するアドレスを選択\0"
+    "クリックしてポートを変更\0"
+    "ダイレクトネットワークポート\0"
+    "1024〜65535（7443 と 17581 を除く）\0"
+    "適用\0"
+    "共有リンクとパスコードを再生成\0"
+    "ポートは 1024〜65535 の範囲で指定してください（7443 と 17581 を除く）。\0"
+    "マイデバイス\0"
+    "デバイスを検索中…\0"
+    "他のデバイスがありません。別の PC で TailRemote を開いてください。\0"
+    "オンライン\0"
+    "前回オンライン\0"
+    "接続\0"
+    "接続済み\0"
+    "この PC を操作中\0"
+    "表示\0"
+    "{name} に接続、オンライン\0"
+    "{name} に接続、前回オンライン\0"
+    "リモートロック解除\0"
+    "Windows ロック画面および UAC 画面での配信とロック解除を許可\0"
+    "ログイン時に起動\0"
+    "システムに従う\0"
+    "アップデートを確認…\0"
+    "アップデートがあります\0"
+    "最新バージョンです\0"
+    "TailRemote {version} は最新バージョンです。\0"
+    "アップデートをダウンロード中…\0"
+    "アップデートを検証中…\0"
+    "アップデートをインストール中…\0"
+    "仮想ディスプレイを追加\0"
+    "仮想ディスプレイを削除\0"
+    "仮想ディスプレイをインストール\0"
+    "無料の仮想ディスプレイコンポーネントをインストールして、リモート画面に合う仮想画面を作成します。\0"
+    "インストール\0"
+    "キャンセル\0"
+    "ドライバーをダウンロード中…\0"
+    "ダウンロードを検証中…\0"
+    "ドライバーをインストール中（UAC を承認してください）…\0"
+    "Windows 向けの高速でプライベートなリモートデスクトップ\0"
+    "リモートロック解除と UAC 操作を許可（推奨）\0"
+    "デスクトップにショートカットを作成\0"
+    "変更…\0"
+    "プライバシーと規約\0"
+    "インストール\0"
+    "TailRemote をインストール中…\0"
+    "TailRemote をインストールしました\0"
+    "TailRemote を開く\0"
+    "TailRemote をアンインストール\0"
+    "TailRemote、バックグラウンドサービス、ファイアウォール規則を削除します。\0"
+    "アンインストール\0"
+    "TailRemote を削除中…\0"
+    "TailRemote を削除しました。\0"
+    "閉じる\0"
+    "Tailscale 管理画面で HTTPS 証明書を有効にしてください\0"
+    "管理画面を開く\0"
+    "AI にコピーして診断\0"
+    "コピー済み · AI に貼り付け\0"
+    "オフライン\0"
+    "スリープ解除\0"
+    "{host} 経由でウェイクパケットを送信しました\0"
+    "同一LANに中継なし\0"
+    "ウェイク失敗\0"
+    "たった今\0"
+    "{n}分前\0"
+    "{n}時間前\0"
+    "{n}日前\0";
+
+constexpr char kKoBlob[] =
+    "TailRemote\0"
+    "TailRemote 열기\0"
+    "업데이트 가능 (v{version})…\0"
+    "종료\0"
+    "시작 중…\0"
+    "오프라인\0"
+    "디스플레이 없음\0"
+    "준비됨\0"
+    "{n}개 연결됨\0"
+    "이 PC 공유\0"
+    "이 PC\0"
+    "Windows 호스트 시작 중…\0"
+    "Windows 호스트 대기 중…\0"
+    "휴대폰으로 스캔하거나 링크 복사\0"
+    "Tailscale에 연결 중…\0"
+    "이 PC를 공유하려면 디스플레이를 연결하거나 활성화하세요.\0"
+    "링크 복사\0"
+    "복사됨\0"
+    "직접 네트워크\0"
+    "Wi-Fi, EasyTier, NetBird, WireGuard 연결도 허용\0"
+    "모든 인터페이스 활성 · 공유할 주소를 선택하세요\0"
+    "클릭하여 포트 변경\0"
+    "직접 네트워크 포트\0"
+    "1024–65535 (7443, 17581 제외)\0"
+    "적용\0"
+    "공유 링크 및 암호 재설정\0"
+    "포트는 1024~65535 사이여야 합니다(7443 및 17581 제외).\0"
+    "내 기기\0"
+    "기기 검색 중…\0"
+    "다른 기기가 없습니다. 다른 컴퓨터에서 TailRemote를 실행하세요.\0"
+    "온라인\0"
+    "마지막으로 온라인\0"
+    "연결\0"
+    "연결됨\0"
+    "이 PC 제어 중\0"
+    "전환\0"
+    "{name}에 연결, 온라인\0"
+    "{name}에 연결, 마지막으로 온라인\0"
+    "원격 잠금 해제\0"
+    "Windows 잠금 화면 및 UAC 프롬프트에서 스트리밍 및 잠금 해제 허용\0"
+    "로그인 시 실행\0"
+    "시스템 따름\0"
+    "업데이트 확인…\0"
+    "업데이트 사용 가능\0"
+    "최신 버전입니다\0"
+    "TailRemote {version}은(는) 최신 버전입니다.\0"
+    "업데이트 다운로드 중…\0"
+    "업데이트 확인 중…\0"
+    "업데이트 설치 중…\0"
+    "가상 디스플레이 추가\0"
+    "가상 디스플레이 제거\0"
+    "가상 디스플레이 설치\0"
+    "무료 가상 디스플레이 구성 요소를 설치하여 원격 화면에 맞는 가상 화면을 만듭니다.\0"
+    "설치\0"
+    "취소\0"
+    "드라이버 다운로드 중…\0"
+    "다운로드 확인 중…\0"
+    "드라이버 설치 중(UAC 승인 필요)…\0"
+    "Windows용 빠르고 안전한 원격 데스크톱\0"
+    "원격 잠금 해제 및 UAC 제어 허용(권장)\0"
+    "바탕 화면 바로 가기 만들기\0"
+    "변경…\0"
+    "개인정보 및 약관\0"
+    "설치\0"
+    "TailRemote 설치 중…\0"
+    "TailRemote가 설치되었습니다\0"
+    "TailRemote 열기\0"
+    "TailRemote 제거\0"
+    "이 PC에서 TailRemote, 백그라운드 서비스 및 방화벽 규칙을 제거합니다.\0"
+    "제거\0"
+    "TailRemote 제거 중…\0"
+    "TailRemote가 제거되었습니다.\0"
+    "닫기\0"
+    "Tailscale 관리 콘솔에서 HTTPS 인증서를 활성화하세요\0"
+    "콘솔 열기\0"
+    "AI에 복사하여 해결\0"
+    "복사됨 · AI에 붙여넣기\0"
+    "오프라인\0"
+    "깨우기\0"
+    "{host}을(를) 통해 깨우기 패킷을 보냈습니다\0"
+    "같은 LAN 릴레이 없음\0"
+    "깨우기 실패\0"
+    "방금 전\0"
+    "{n}분 전\0"
+    "{n}시간 전\0"
+    "{n}일 전\0";
+
+constexpr char kDeBlob[] =
+    "TailRemote\0"
+    "TailRemote öffnen\0"
+    "Update verfügbar (v{version})…\0"
+    "Beenden\0"
+    "Startet…\0"
+    "Offline\0"
+    "Kein Display\0"
+    "Bereit\0"
+    "{n} verbunden\0"
+    "Diesen PC teilen\0"
+    "Dieser PC\0"
+    "Windows-Host wird gestartet…\0"
+    "Warte auf Windows-Host…\0"
+    "Mit dem Smartphone scannen oder Link kopieren\0"
+    "Verbindung zu Tailscale…\0"
+    "Schließe ein Display an oder aktiviere es, um diesen PC zu teilen.\0"
+    "Link kopieren\0"
+    "Kopiert\0"
+    "Direktes Netzwerk\0"
+    "Auch Wi-Fi, EasyTier, NetBird oder WireGuard erlauben\0"
+    "Alle Schnittstellen aktiv · Adresse zum Teilen wählen\0"
+    "Klicken zum Ändern des Ports\0"
+    "Port für direktes Netzwerk\0"
+    "1024–65535 (außer 7443 und 17581)\0"
+    "Anwenden\0"
+    "Link und Passcode zurücksetzen\0"
+    "Port muss zwischen 1024 und 65535 liegen (außer 7443 und 17581).\0"
+    "Meine Geräte\0"
+    "Suche nach Geräten…\0"
+    "Noch keine weiteren Geräte. Öffne TailRemote auf einem anderen Computer.\0"
+    "Online\0"
+    "Zuletzt online\0"
+    "Verbinden\0"
+    "Verbunden\0"
+    "Steuert diesen PC\0"
+    "Anzeigen\0"
+    "Mit {name} verbinden, online\0"
+    "Mit {name} verbinden, zuletzt online\0"
+    "Fernentsperrung\0"
+    "Streaming und Entsperren auf dem Windows-Sperrbildschirm und bei UAC-Abfragen erlauben\0"
+    "Beim Start öffnen\0"
+    "Systemsprache\0"
+    "Nach Updates suchen…\0"
+    "Update verfügbar\0"
+    "Auf dem neuesten Stand\0"
+    "TailRemote {version} ist bereits die neueste Version.\0"
+    "Update wird heruntergeladen…\0"
+    "Update wird überprüft…\0"
+    "Update wird installiert…\0"
+    "Virtuelles Display hinzufügen\0"
+    "Virtuelles Display entfernen\0"
+    "Virtuelles Display installieren\0"
+    "Installiere die kostenlose Komponente, um ein passendes virtuelles Display zu erstellen.\0"
+    "Installieren\0"
+    "Abbrechen\0"
+    "Treiber wird heruntergeladen…\0"
+    "Download wird geprüft…\0"
+    "Treiber wird installiert (UAC bestätigen)…\0"
+    "Schneller, privater Remote-Desktop für Windows\0"
+    "Fernentsperrung & UAC-Steuerung erlauben (Empfohlen)\0"
+    "Desktop-Verknüpfung erstellen\0"
+    "Ändern…\0"
+    "Datenschutz & Bedingungen\0"
+    "Installieren\0"
+    "TailRemote wird installiert…\0"
+    "TailRemote wurde installiert\0"
+    "TailRemote öffnen\0"
+    "TailRemote deinstallieren\0"
+    "Entfernt TailRemote, den Hintergrunddienst und die Firewall-Regel von diesem PC.\0"
+    "Deinstallieren\0"
+    "TailRemote wird entfernt…\0"
+    "TailRemote wurde entfernt.\0"
+    "Schließen\0"
+    "HTTPS-Zertifikate in der Tailscale-Konsole aktivieren\0"
+    "Konsole öffnen\0"
+    "Für KI kopieren\0"
+    "Kopiert · In KI einfügen\0"
+    "Offline\0"
+    "Aufwecken\0"
+    "Wake-Paket über {host} gesendet\0"
+    "Kein LAN-Relay\0"
+    "Aufwecken fehlgeschlagen\0"
+    "gerade eben\0"
+    "vor {n} Min.\0"
+    "vor {n} Std.\0"
+    "vor {n} T.\0";
+
+constexpr char kFrBlob[] =
+    "TailRemote\0"
+    "Ouvrir TailRemote\0"
+    "Mise à jour disponible (v{version})…\0"
+    "Quitter\0"
+    "Démarrage…\0"
+    "Hors ligne\0"
+    "Aucun écran\0"
+    "Prêt\0"
+    "{n} connecté(s)\0"
+    "Partager ce PC\0"
+    "Ce PC\0"
+    "Démarrage de l’hôte Windows…\0"
+    "En attente de l’hôte Windows…\0"
+    "Scannez avec votre téléphone ou copiez le lien\0"
+    "Connexion à Tailscale…\0"
+    "Connectez ou activez un écran pour partager ce PC.\0"
+    "Copier le lien\0"
+    "Copié\0"
+    "Réseau direct\0"
+    "Autoriser aussi Wi-Fi, EasyTier, NetBird ou WireGuard\0"
+    "Toutes les interfaces actives · choisissez une adresse\0"
+    "Cliquer pour modifier le port\0"
+    "Port du réseau direct\0"
+    "1024–65535 (hors 7443 et 17581)\0"
+    "Appliquer\0"
+    "Réinitialiser le lien et le code\0"
+    "Le port doit être compris entre 1024 et 65535 (hors 7443 et 17581).\0"
+    "Mes appareils\0"
+    "Recherche d’appareils…\0"
+    "Aucun autre appareil. Ouvrez TailRemote sur un autre ordinateur.\0"
+    "En ligne\0"
+    "Vu récemment\0"
+    "Connecter\0"
+    "Connecté\0"
+    "Contrôle ce PC\0"
+    "Afficher\0"
+    "Se connecter à {name}, en ligne\0"
+    "Se connecter à {name}, vu récemment\0"
+    "Déverr. distant\0"
+    "Autoriser la diffusion et le déverrouillage sur l’écran de verrouillage Windows et UAC\0"
+    "Lancer à la session\0"
+    "Suivre le système\0"
+    "Rechercher des mises à jour…\0"
+    "Mise à jour disponible\0"
+    "Vous êtes à jour\0"
+    "TailRemote {version} est déjà la dernière version.\0"
+    "Téléchargement de la mise à jour…\0"
+    "Vérification de la mise à jour…\0"
+    "Installation de la mise à jour…\0"
+    "Ajouter un écran virtuel\0"
+    "Supprimer l’écran virtuel\0"
+    "Installer l’écran virtuel\0"
+    "Installez le composant gratuit pour créer un écran virtuel adapté à votre appareil.\0"
+    "Installer\0"
+    "Annuler\0"
+    "Téléchargement du pilote…\0"
+    "Vérification du téléchargement…\0"
+    "Installation du pilote (approuvez UAC)…\0"
+    "Bureau à distance rapide et privé pour Windows\0"
+    "Autoriser le déverrouillage à distance et UAC (Recommandé)\0"
+    "Créer un raccourci sur le bureau\0"
+    "Modifier…\0"
+    "Confidentialité & Conditions\0"
+    "Installer\0"
+    "Installation de TailRemote…\0"
+    "TailRemote est installé\0"
+    "Ouvrir TailRemote\0"
+    "Désinstaller TailRemote\0"
+    "Supprime TailRemote, son service en arrière-plan et sa règle de pare-feu.\0"
+    "Désinstaller\0"
+    "Suppression de TailRemote…\0"
+    "TailRemote a été supprimé.\0"
+    "Fermer\0"
+    "Activez les certificats HTTPS dans la console Tailscale\0"
+    "Ouvrir la console\0"
+    "Copier pour l’IA\0"
+    "Copié · Coller dans l’IA\0"
+    "Hors ligne\0"
+    "Réveiller\0"
+    "Paquet d’éveil envoyé via {host}\0"
+    "Aucun relais LAN\0"
+    "Échec du réveil\0"
+    "à l’instant\0"
+    "il y a {n} min\0"
+    "il y a {n} h\0"
+    "il y a {n} j\0";
+
+constexpr char kEsBlob[] =
+    "TailRemote\0"
+    "Abrir TailRemote\0"
+    "Actualización disponible (v{version})…\0"
+    "Salir\0"
+    "Iniciando…\0"
+    "Sin conexión\0"
+    "Sin pantalla\0"
+    "Listo\0"
+    "{n} conectado(s)\0"
+    "Compartir este PC\0"
+    "Este PC\0"
+    "Iniciando el host de Windows…\0"
+    "Esperando al host de Windows…\0"
+    "Escanea con tu teléfono o copia el enlace\0"
+    "Conectando con Tailscale…\0"
+    "Conecta o activa una pantalla para compartir este PC.\0"
+    "Copiar enlace\0"
+    "Copiado\0"
+    "Red directa\0"
+    "Permitir también Wi-Fi, EasyTier, NetBird o WireGuard\0"
+    "Todas las interfaces activas · elige una dirección\0"
+    "Haz clic para cambiar el puerto\0"
+    "Puerto de red directa\0"
+    "1024–65535 (excluyendo 7443 y 17581)\0"
+    "Aplicar\0"
+    "Restablecer enlace y código\0"
+    "El puerto debe estar entre 1024 y 65535 (excluyendo 7443 y 17581).\0"
+    "Mis dispositivos\0"
+    "Buscando dispositivos…\0"
+    "Aún no hay otros dispositivos. Abre TailRemote en otro equipo.\0"
+    "En línea\0"
+    "Visto recientemente\0"
+    "Conectar\0"
+    "Conectado\0"
+    "Controlando este PC\0"
+    "Mostrar\0"
+    "Conectar a {name}, en línea\0"
+    "Conectar a {name}, visto recientemente\0"
+    "Desbloq. remoto\0"
+    "Permitir transmisión y desbloqueo en la pantalla de bloqueo de Windows y avisos UAC\0"
+    "Iniciar con sesión\0"
+    "Según el sistema\0"
+    "Buscar actualizaciones…\0"
+    "Actualización disponible\0"
+    "Estás al día\0"
+    "TailRemote {version} es la versión más reciente.\0"
+    "Descargando actualización…\0"
+    "Verificando actualización…\0"
+    "Instalando actualización…\0"
+    "Añadir pantalla virtual\0"
+    "Quitar pantalla virtual\0"
+    "Instalar pantalla virtual\0"
+    "Instala el componente gratuito para crear una pantalla virtual adaptada a tu dispositivo.\0"
+    "Instalar\0"
+    "Cancelar\0"
+    "Descargando controlador…\0"
+    "Verificando descarga…\0"
+    "Instalando controlador (aprueba UAC)…\0"
+    "Escritorio remoto rápido y privado para Windows\0"
+    "Permitir desbloqueo remoto y control UAC (Recomendado)\0"
+    "Crear acceso directo en el escritorio\0"
+    "Cambiar…\0"
+    "Privacidad y términos\0"
+    "Instalar\0"
+    "Instalando TailRemote…\0"
+    "TailRemote se ha instalado\0"
+    "Abrir TailRemote\0"
+    "Desinstalar TailRemote\0"
+    "Elimina TailRemote, su servicio en segundo plano y su regla de firewall.\0"
+    "Desinstalar\0"
+    "Eliminando TailRemote…\0"
+    "TailRemote se ha eliminado.\0"
+    "Cerrar\0"
+    "Activa los certificados HTTPS en la consola de Tailscale\0"
+    "Abrir consola\0"
+    "Copiar para IA\0"
+    "Copiado · Pegar en IA\0"
+    "Sin conexión\0"
+    "Despertar\0"
+    "Paquete de activación enviado mediante {host}\0"
+    "Sin relé LAN\0"
+    "Error al despertar\0"
+    "ahora mismo\0"
+    "hace {n} min\0"
+    "hace {n} h\0"
+    "hace {n} d\0";
+
+constexpr char kPtBlob[] =
+    "TailRemote\0"
+    "Abrir TailRemote\0"
+    "Atualização disponível (v{version})…\0"
+    "Sair\0"
+    "Iniciando…\0"
+    "Offline\0"
+    "Sem tela\0"
+    "Pronto\0"
+    "{n} conectado(s)\0"
+    "Compartilhar este PC\0"
+    "Este PC\0"
+    "Iniciando o host do Windows…\0"
+    "Aguardando o host do Windows…\0"
+    "Escaneie com seu celular ou copie o link\0"
+    "Conectando ao Tailscale…\0"
+    "Conecte ou ative uma tela para compartilhar este PC.\0"
+    "Copiar link\0"
+    "Copiado\0"
+    "Rede direta\0"
+    "Permitir também Wi-Fi, EasyTier, NetBird ou WireGuard\0"
+    "Todas as interfaces ativas · escolha um endereço\0"
+    "Clique para alterar a porta\0"
+    "Porta da rede direta\0"
+    "1024–65535 (exceto 7443 e 17581)\0"
+    "Aplicar\0"
+    "Redefinir link e código\0"
+    "A porta deve estar entre 1024 e 65535 (exceto 7443 e 17581).\0"
+    "Meus dispositivos\0"
+    "Procurando dispositivos…\0"
+    "Ainda não há outros dispositivos. Abra o TailRemote em outro computador.\0"
+    "Online\0"
+    "Visto recentemente\0"
+    "Conectar\0"
+    "Conectado\0"
+    "Controlando este PC\0"
+    "Mostrar\0"
+    "Conectar a {name}, online\0"
+    "Conectar a {name}, visto recentemente\0"
+    "Desbloq. remoto\0"
+    "Permitir transmissão e desbloqueio na tela de bloqueio do Windows e avisos UAC\0"
+    "Iniciar com sessão\0"
+    "Seguir sistema\0"
+    "Verificar atualizações…\0"
+    "Atualização disponível\0"
+    "Tudo atualizado\0"
+    "O TailRemote {version} já é a versão mais recente.\0"
+    "Baixando atualização…\0"
+    "Verificando atualização…\0"
+    "Instalando atualização…\0"
+    "Adicionar tela virtual\0"
+    "Remover tela virtual\0"
+    "Instalar tela virtual\0"
+    "Instale o componente gratuito para criar uma tela virtual adaptada ao seu dispositivo.\0"
+    "Instalar\0"
+    "Cancelar\0"
+    "Baixando controlador…\0"
+    "Verificando download…\0"
+    "Instalando controlador (aprove o UAC)…\0"
+    "Área de trabalho remota rápida e privada para Windows\0"
+    "Permitir desbloqueio remoto e controle UAC (Recomendado)\0"
+    "Criar atalho na área de trabalho\0"
+    "Alterar…\0"
+    "Privacidade e termos\0"
+    "Instalar\0"
+    "Instalando o TailRemote…\0"
+    "TailRemote instalado\0"
+    "Abrir TailRemote\0"
+    "Desinstalar TailRemote\0"
+    "Remove o TailRemote, seu serviço em segundo plano e a regra de firewall.\0"
+    "Desinstalar\0"
+    "Removendo o TailRemote…\0"
+    "O TailRemote foi removido.\0"
+    "Fechar\0"
+    "Ative os certificados HTTPS no console do Tailscale\0"
+    "Abrir console\0"
+    "Copiar para IA\0"
+    "Copiado · Colar na IA\0"
+    "Offline\0"
+    "Acordar\0"
+    "Pacote de ativação enviado via {host}\0"
+    "Sem relé LAN\0"
+    "Falha ao acordar\0"
+    "agora\0"
+    "há {n} min\0"
+    "há {n} h\0"
+    "há {n} d\0";
+
+struct LocaleBlob {
+    const char* data;
+    uint16_t size;
+    uint16_t count;
 };
 
-constexpr Table kZhHans = {
-    "TailRemote",
-    "打开 TailRemote",
-    "检查更新…",
-    "退出",
-    "正在启动…",
-    "离线",
-    "无显示器",
-    "就绪",
-    "{n} 个已连接",
-    "共享此电脑",
-    "此电脑",
-    "正在启动 Windows 宿主…",
-    "正在等待 Windows 宿主…",
-    "使用手机扫码，或复制链接",
-    "正在连接 Tailscale…",
-    "请连接或启用显示器以共享此电脑。",
-    "复制链接",
-    "已复制",
-    "直连网络",
-    "也支持 Wi-Fi、EasyTier、NetBird 或 WireGuard",
-    "所有网卡均已生效 · 选择要分享的地址",
-    "点击修改端口",
-    "直连网络端口",
-    "1024–65535（不含 7443 和 17581）",
-    "应用",
-    "重置分享链接和口令",
-    "端口必须在 1024 到 65535 之间（不能为 7443 或 17581）。",
-    "我的设备",
-    "正在查找设备…",
-    "暂无其他设备。请在另一台电脑上打开 TailRemote。",
-    "在线",
-    "上次在线",
-    "连接",
-    "已连接",
-    "切换",
-    "连接到 {name}，在线",
-    "连接到 {name}，上次在线",
-    "远程解锁",
-    "允许在 Windows 锁屏和 UAC 提示界面串流并解锁",
-    "开机自启",
-    "跟随系统",
-    "检查更新…",
-    "发现新版本",
-    "已是最新版本",
-    "当前 TailRemote {version} 已是最新版本。",
-    "正在下载更新…",
-    "正在校验更新…",
-    "正在安装更新…",
-    "添加虚拟显示器",
-    "移除虚拟显示器",
-    "安装虚拟显示器",
-    "安装免费的虚拟显示器组件，即可创建与远程屏幕 1:1 匹配的虚拟屏。",
-    "立即安装",
-    "取消",
-    "正在下载虚拟显示器驱动…",
-    "正在校验 SHA-256 与数字签名…",
-    "正在安装驱动（请批准管理员提示）…",
-    "轻量、私密的 Windows 远程桌面",
-    "允许远程解锁与 UAC 控制（推荐）",
-    "创建桌面快捷方式",
-    "更改…",
-    "隐私与条款",
-    "立即安装",
-    "正在安装 TailRemote…",
-    "TailRemote 安装完成",
-    "打开 TailRemote",
-    "卸载 TailRemote",
-    "从此电脑移除 TailRemote 及其后台服务与防火墙规则。",
-    "卸载",
-    "正在卸载 TailRemote…",
-    "TailRemote 已卸载完成。",
-    "关闭",
-    "请在 Tailscale 控制台开启 HTTPS 证书",
-    "打开控制台",
-    "复制给 AI 排错",
-    "已复制 · 粘贴给 AI",
-    "离线",
-    "唤醒",
-    "已通过 {host} 发送唤醒包",
-    "无同网段中继",
-    "唤醒失败",
-    "刚刚",
-    "{n} 分钟前",
-    "{n} 小时前",
-    "{n} 天前"
-};
+constexpr std::array<LocaleBlob, kLangCount> kBlobs = {{
+    {kEnBlob, static_cast<uint16_t>(sizeof(kEnBlob) - 1), static_cast<uint16_t>(kKeyCount)},
+    {kZhHansBlob, static_cast<uint16_t>(sizeof(kZhHansBlob) - 1), static_cast<uint16_t>(kLocalizedCount)},
+    {kZhHantBlob, static_cast<uint16_t>(sizeof(kZhHantBlob) - 1), static_cast<uint16_t>(kLocalizedCount)},
+    {kJaBlob, static_cast<uint16_t>(sizeof(kJaBlob) - 1), static_cast<uint16_t>(kLocalizedCount)},
+    {kKoBlob, static_cast<uint16_t>(sizeof(kKoBlob) - 1), static_cast<uint16_t>(kLocalizedCount)},
+    {kDeBlob, static_cast<uint16_t>(sizeof(kDeBlob) - 1), static_cast<uint16_t>(kLocalizedCount)},
+    {kFrBlob, static_cast<uint16_t>(sizeof(kFrBlob) - 1), static_cast<uint16_t>(kLocalizedCount)},
+    {kEsBlob, static_cast<uint16_t>(sizeof(kEsBlob) - 1), static_cast<uint16_t>(kLocalizedCount)},
+    {kPtBlob, static_cast<uint16_t>(sizeof(kPtBlob) - 1), static_cast<uint16_t>(kLocalizedCount)},
+}};
 
-constexpr Table kZhHant = {
-    "TailRemote",
-    "開啟 TailRemote",
-    "檢查更新…",
-    "結束",
-    "正在啟動…",
-    "離線",
-    "無顯示器",
-    "就緒",
-    "{n} 個已連線",
-    "共享此電腦",
-    "此電腦",
-    "正在啟動 Windows 主機…",
-    "正在等待 Windows 主機…",
-    "使用手機掃碼，或複製連結",
-    "正在連線到 Tailscale…",
-    "請連接或啟用顯示器以共享此電腦。",
-    "複製連結",
-    "已複製",
-    "直連網路",
-    "也支援 Wi-Fi、EasyTier、NetBird 或 WireGuard",
-    "所有網路介面皆已啟用 · 選擇要分享的位址",
-    "點擊修改連接埠",
-    "直連網路連接埠",
-    "1024–65535（不含 7443 與 17581）",
-    "套用",
-    "重設分享連結與密碼",
-    "連接埠必須介於 1024 與 65535 之間（不含 7443 與 17581）。",
-    "我的裝置",
-    "正在尋找裝置…",
-    "尚無其他裝置。請在另一部電腦上開啟 TailRemote。",
-    "線上",
-    "上次線上",
-    "連線",
-    "已連線",
-    "切換",
-    "連線至 {name}，線上",
-    "連線至 {name}，上次線上",
-    "遠端解鎖",
-    "允許在 Windows 鎖定畫面與 UAC 提示中串流並解鎖",
-    "登入時啟動",
-    "跟隨系統",
-    "檢查更新…",
-    "有可用更新",
-    "已是最新版本",
-    "目前的 TailRemote {version} 已是最新版本。",
-    "正在下載更新…",
-    "正在驗證更新…",
-    "正在安裝更新…",
-    "新增虛擬顯示器",
-    "移除虛擬顯示器",
-    "安裝虛擬顯示器",
-    "安裝免費的虛擬顯示器元件，即可建立與遠端螢幕 1:1 匹配的虛擬螢幕。",
-    "立即安裝",
-    "取消",
-    "正在下載虛擬顯示器驅動…",
-    "正在驗證 SHA-256 與數位簽章…",
-    "正在安裝驅動（請核准系統管理員提示）…",
-    "輕量、私密的 Windows 遠端桌面",
-    "允許遠端解鎖與 UAC 控制（建議）",
-    "建立桌面捷徑",
-    "變更…",
-    "隱私與條款",
-    "立即安裝",
-    "正在安裝 TailRemote…",
-    "TailRemote 安裝完成",
-    "開啟 TailRemote",
-    "解除安裝 TailRemote",
-    "從此電腦移除 TailRemote 及其背景服務與防火牆規則。",
-    "解除安裝",
-    "正在移除 TailRemote…",
-    "TailRemote 已移除完成。",
-    "關閉",
-    "請在 Tailscale 控制台開啟 HTTPS 憑證",
-    "開啟控制台",
-    "複製給 AI 排錯",
-    "已複製 · 貼給 AI",
-    "離線",
-    "喚醒",
-    "已透過 {host} 傳送喚醒封包",
-    "無同網段中繼",
-    "喚醒失敗",
-    "剛剛",
-    "{n} 分鐘前",
-    "{n} 小時前",
-    "{n} 天前"
-};
+constexpr bool validateAllBlobs() {
+    for (int i = 0; i < kLangCount; ++i) {
+        const auto& b = kBlobs[i];
+        size_t count = 0;
+        size_t pos = 0;
+        while (pos < b.size) {
+            const size_t start = pos;
+            while (pos < b.size && b.data[pos] != '\0') ++pos;
+            if (pos >= b.size || pos == start) return false;
+            ++count;
+            ++pos;
+        }
+        if (count != b.count) return false;
+    }
+    return true;
+}
+static_assert(validateAllBlobs(), "Locale string blob mismatch");
 
-constexpr Table kJa = {
-    "TailRemote",
-    "TailRemote を開く",
-    "アップデートを確認…",
-    "終了",
-    "起動中…",
-    "オフライン",
-    "ディスプレイなし",
-    "準備完了",
-    "{n} 台接続中",
-    "この PC を共有",
-    "この PC",
-    "Windows ホストを起動中…",
-    "Windows ホストを待機中…",
-    "スマホでスキャンするかリンクをコピー",
-    "Tailscale に接続中…",
-    "この PC を共有するにはディスプレイを接続または有効にしてください。",
-    "リンクをコピー",
-    "コピー済み",
-    "ダイレクトネットワーク",
-    "Wi-Fi・EasyTier・NetBird・WireGuard でも接続可能",
-    "全インターフェース有効 · 共有するアドレスを選択",
-    "クリックしてポートを変更",
-    "ダイレクトネットワークポート",
-    "1024〜65535（7443 と 17581 を除く）",
-    "適用",
-    "共有リンクとパスコードを再生成",
-    "ポートは 1024〜65535 の範囲で指定してください（7443 と 17581 を除く）。",
-    "マイデバイス",
-    "デバイスを検索中…",
-    "他のデバイスがありません。別の PC で TailRemote を開いてください。",
-    "オンライン",
-    "前回オンライン",
-    "接続",
-    "接続済み",
-    "表示",
-    "{name} に接続、オンライン",
-    "{name} に接続、前回オンライン",
-    "リモートロック解除",
-    "Windows ロック画面および UAC 画面での配信とロック解除を許可",
-    "ログイン時に起動",
-    "システムに従う",
-    "アップデートを確認…",
-    "アップデートがあります",
-    "最新バージョンです",
-    "TailRemote {version} は最新バージョンです。",
-    "アップデートをダウンロード中…",
-    "アップデートを検証中…",
-    "アップデートをインストール中…",
-    "仮想ディスプレイを追加",
-    "仮想ディスプレイを削除",
-    "仮想ディスプレイをインストール",
-    "無料の仮想ディスプレイコンポーネントをインストールして、リモート画面に合う仮想画面を作成します。",
-    "インストール",
-    "キャンセル",
-    "ドライバーをダウンロード中…",
-    "SHA-256 と署名を検証中…",
-    "ドライバーをインストール中（UAC を承認してください）…",
-    "Windows 向けの高速でプライベートなリモートデスクトップ",
-    "リモートロック解除と UAC 操作を許可（推奨）",
-    "デスクトップにショートカットを作成",
-    "変更…",
-    "プライバシーと規約",
-    "インストール",
-    "TailRemote をインストール中…",
-    "TailRemote をインストールしました",
-    "TailRemote を開く",
-    "TailRemote をアンインストール",
-    "TailRemote、バックグラウンドサービス、ファイアウォール規則を削除します。",
-    "アンインストール",
-    "TailRemote を削除中…",
-    "TailRemote を削除しました。",
-    "閉じる",
-    "Tailscale 管理画面で HTTPS 証明書を有効にしてください",
-    "管理画面を開く",
-    "AI にコピーして診断",
-    "コピー済み · AI に貼り付け",
-    "オフライン",
-    "スリープ解除",
-    "{host} 経由でウェイクパケットを送信しました",
-    "同一LANに中継なし",
-    "ウェイク失敗",
-    "たった今",
-    "{n}分前",
-    "{n}時間前",
-    "{n}日前"
-};
-
-constexpr Table kKo = {
-    "TailRemote",
-    "TailRemote 열기",
-    "업데이트 확인…",
-    "종료",
-    "시작 중…",
-    "오프라인",
-    "디스플레이 없음",
-    "준비됨",
-    "{n}개 연결됨",
-    "이 PC 공유",
-    "이 PC",
-    "Windows 호스트 시작 중…",
-    "Windows 호스트 대기 중…",
-    "휴대폰으로 스캔하거나 링크 복사",
-    "Tailscale에 연결 중…",
-    "이 PC를 공유하려면 디스플레이를 연결하거나 활성화하세요.",
-    "링크 복사",
-    "복사됨",
-    "직접 네트워크",
-    "Wi-Fi, EasyTier, NetBird, WireGuard 연결도 허용",
-    "모든 인터페이스 활성 · 공유할 주소를 선택하세요",
-    "클릭하여 포트 변경",
-    "직접 네트워크 포트",
-    "1024–65535 (7443, 17581 제외)",
-    "적용",
-    "공유 링크 및 암호 재설정",
-    "포트는 1024~65535 사이여야 합니다(7443 및 17581 제외).",
-    "내 기기",
-    "기기 검색 중…",
-    "다른 기기가 없습니다. 다른 컴퓨터에서 TailRemote를 실행하세요.",
-    "온라인",
-    "마지막으로 온라인",
-    "연결",
-    "연결됨",
-    "전환",
-    "{name}에 연결, 온라인",
-    "{name}에 연결, 마지막으로 온라인",
-    "원격 잠금 해제",
-    "Windows 잠금 화면 및 UAC 프롬프트에서 스트리밍 및 잠금 해제 허용",
-    "로그인 시 실행",
-    "시스템 따름",
-    "업데이트 확인…",
-    "업데이트 사용 가능",
-    "최신 버전입니다",
-    "TailRemote {version}은(는) 최신 버전입니다.",
-    "업데이트 다운로드 중…",
-    "업데이트 확인 중…",
-    "업데이트 설치 중…",
-    "가상 디스플레이 추가",
-    "가상 디스플레이 제거",
-    "가상 디스플레이 설치",
-    "무료 가상 디스플레이 구성 요소를 설치하여 원격 화면에 맞는 가상 화면을 만듭니다.",
-    "설치",
-    "취소",
-    "드라이버 다운로드 중…",
-    "SHA-256 및 서명 검증 중…",
-    "드라이버 설치 중(UAC 승인 필요)…",
-    "Windows용 빠르고 안전한 원격 데스크톱",
-    "원격 잠금 해제 및 UAC 제어 허용(권장)",
-    "바탕 화면 바로 가기 만들기",
-    "변경…",
-    "개인정보 및 약관",
-    "설치",
-    "TailRemote 설치 중…",
-    "TailRemote가 설치되었습니다",
-    "TailRemote 열기",
-    "TailRemote 제거",
-    "이 PC에서 TailRemote, 백그라운드 서비스 및 방화벽 규칙을 제거합니다.",
-    "제거",
-    "TailRemote 제거 중…",
-    "TailRemote가 제거되었습니다.",
-    "닫기",
-    "Tailscale 관리 콘솔에서 HTTPS 인증서를 활성화하세요",
-    "콘솔 열기",
-    "AI에 복사하여 해결",
-    "복사됨 · AI에 붙여넣기",
-    "오프라인",
-    "깨우기",
-    "{host}을(를) 통해 깨우기 패킷을 보냈습니다",
-    "같은 LAN 릴레이 없음",
-    "깨우기 실패",
-    "방금 전",
-    "{n}분 전",
-    "{n}시간 전",
-    "{n}일 전"
-};
-
-constexpr Table kDe = {
-    "TailRemote",
-    "TailRemote öffnen",
-    "Nach Updates suchen…",
-    "Beenden",
-    "Startet…",
-    "Offline",
-    "Kein Display",
-    "Bereit",
-    "{n} verbunden",
-    "Diesen PC teilen",
-    "Dieser PC",
-    "Windows-Host wird gestartet…",
-    "Warte auf Windows-Host…",
-    "Mit dem Smartphone scannen oder Link kopieren",
-    "Verbindung zu Tailscale…",
-    "Schließe ein Display an oder aktiviere es, um diesen PC zu teilen.",
-    "Link kopieren",
-    "Kopiert",
-    "Direktes Netzwerk",
-    "Auch Wi-Fi, EasyTier, NetBird oder WireGuard erlauben",
-    "Alle Schnittstellen aktiv · Adresse zum Teilen wählen",
-    "Klicken zum Ändern des Ports",
-    "Port für direktes Netzwerk",
-    "1024–65535 (außer 7443 und 17581)",
-    "Anwenden",
-    "Link und Passcode zurücksetzen",
-    "Port muss zwischen 1024 und 65535 liegen (außer 7443 und 17581).",
-    "Meine Geräte",
-    "Suche nach Geräten…",
-    "Noch keine weiteren Geräte. Öffne TailRemote auf einem anderen Computer.",
-    "Online",
-    "Zuletzt online",
-    "Verbinden",
-    "Verbunden",
-    "Anzeigen",
-    "Mit {name} verbinden, online",
-    "Mit {name} verbinden, zuletzt online",
-    "Fernentsperrung",
-    "Streaming und Entsperren auf dem Windows-Sperrbildschirm und bei UAC-Abfragen erlauben",
-    "Beim Start öffnen",
-    "Systemsprache",
-    "Nach Updates suchen…",
-    "Update verfügbar",
-    "Auf dem neuesten Stand",
-    "TailRemote {version} ist bereits die neueste Version.",
-    "Update wird heruntergeladen…",
-    "Update wird überprüft…",
-    "Update wird installiert…",
-    "Virtuelles Display hinzufügen",
-    "Virtuelles Display entfernen",
-    "Virtuelles Display installieren",
-    "Installiere die kostenlose Komponente, um ein passendes virtuelles Display zu erstellen.",
-    "Installieren",
-    "Abbrechen",
-    "Treiber wird heruntergeladen…",
-    "SHA-256 & Signatur werden geprüft…",
-    "Treiber wird installiert (UAC bestätigen)…",
-    "Schneller, privater Remote-Desktop für Windows",
-    "Fernentsperrung & UAC-Steuerung erlauben (Empfohlen)",
-    "Desktop-Verknüpfung erstellen",
-    "Ändern…",
-    "Datenschutz & Bedingungen",
-    "Installieren",
-    "TailRemote wird installiert…",
-    "TailRemote wurde installiert",
-    "TailRemote öffnen",
-    "TailRemote deinstallieren",
-    "Entfernt TailRemote, den Hintergrunddienst und die Firewall-Regel von diesem PC.",
-    "Deinstallieren",
-    "TailRemote wird entfernt…",
-    "TailRemote wurde entfernt.",
-    "Schließen",
-    "HTTPS-Zertifikate in der Tailscale-Konsole aktivieren",
-    "Konsole öffnen",
-    "Für KI kopieren",
-    "Kopiert · In KI einfügen",
-    "Offline",
-    "Aufwecken",
-    "Wake-Paket über {host} gesendet",
-    "Kein LAN-Relay",
-    "Aufwecken fehlgeschlagen",
-    "gerade eben",
-    "vor {n} Min.",
-    "vor {n} Std.",
-    "vor {n} T."
-};
-
-constexpr Table kFr = {
-    "TailRemote",
-    "Ouvrir TailRemote",
-    "Rechercher des mises à jour…",
-    "Quitter",
-    "Démarrage…",
-    "Hors ligne",
-    "Aucun écran",
-    "Prêt",
-    "{n} connecté(s)",
-    "Partager ce PC",
-    "Ce PC",
-    "Démarrage de l’hôte Windows…",
-    "En attente de l’hôte Windows…",
-    "Scannez avec votre téléphone ou copiez le lien",
-    "Connexion à Tailscale…",
-    "Connectez ou activez un écran pour partager ce PC.",
-    "Copier le lien",
-    "Copié",
-    "Réseau direct",
-    "Autoriser aussi Wi-Fi, EasyTier, NetBird ou WireGuard",
-    "Toutes les interfaces actives · choisissez une adresse",
-    "Cliquer pour modifier le port",
-    "Port du réseau direct",
-    "1024–65535 (hors 7443 et 17581)",
-    "Appliquer",
-    "Réinitialiser le lien et le code",
-    "Le port doit être compris entre 1024 et 65535 (hors 7443 et 17581).",
-    "Mes appareils",
-    "Recherche d’appareils…",
-    "Aucun autre appareil. Ouvrez TailRemote sur un autre ordinateur.",
-    "En ligne",
-    "Vu récemment",
-    "Connecter",
-    "Connecté",
-    "Afficher",
-    "Se connecter à {name}, en ligne",
-    "Se connecter à {name}, vu récemment",
-    "Déverr. distant",
-    "Autoriser la diffusion et le déverrouillage sur l’écran de verrouillage Windows et UAC",
-    "Lancer à la session",
-    "Suivre le système",
-    "Rechercher des mises à jour…",
-    "Mise à jour disponible",
-    "Vous êtes à jour",
-    "TailRemote {version} est déjà la dernière version.",
-    "Téléchargement de la mise à jour…",
-    "Vérification de la mise à jour…",
-    "Installation de la mise à jour…",
-    "Ajouter un écran virtuel",
-    "Supprimer l’écran virtuel",
-    "Installer l’écran virtuel",
-    "Installez le composant gratuit pour créer un écran virtuel adapté à votre appareil.",
-    "Installer",
-    "Annuler",
-    "Téléchargement du pilote…",
-    "Vérification SHA-256 et signature…",
-    "Installation du pilote (approuvez UAC)…",
-    "Bureau à distance rapide et privé pour Windows",
-    "Autoriser le déverrouillage à distance et UAC (Recommandé)",
-    "Créer un raccourci sur le bureau",
-    "Modifier…",
-    "Confidentialité & Conditions",
-    "Installer",
-    "Installation de TailRemote…",
-    "TailRemote est installé",
-    "Ouvrir TailRemote",
-    "Désinstaller TailRemote",
-    "Supprime TailRemote, son service en arrière-plan et sa règle de pare-feu.",
-    "Désinstaller",
-    "Suppression de TailRemote…",
-    "TailRemote a été supprimé.",
-    "Fermer",
-    "Activez les certificats HTTPS dans la console Tailscale",
-    "Ouvrir la console",
-    "Copier pour l’IA",
-    "Copié · Coller dans l’IA",
-    "Hors ligne",
-    "Réveiller",
-    "Paquet d’éveil envoyé via {host}",
-    "Aucun relais LAN",
-    "Échec du réveil",
-    "à l’instant",
-    "il y a {n} min",
-    "il y a {n} h",
-    "il y a {n} j"
-};
-
-constexpr Table kEs = {
-    "TailRemote",
-    "Abrir TailRemote",
-    "Buscar actualizaciones…",
-    "Salir",
-    "Iniciando…",
-    "Sin conexión",
-    "Sin pantalla",
-    "Listo",
-    "{n} conectado(s)",
-    "Compartir este PC",
-    "Este PC",
-    "Iniciando el host de Windows…",
-    "Esperando al host de Windows…",
-    "Escanea con tu teléfono o copia el enlace",
-    "Conectando con Tailscale…",
-    "Conecta o activa una pantalla para compartir este PC.",
-    "Copiar enlace",
-    "Copiado",
-    "Red directa",
-    "Permitir también Wi-Fi, EasyTier, NetBird o WireGuard",
-    "Todas las interfaces activas · elige una dirección",
-    "Haz clic para cambiar el puerto",
-    "Puerto de red directa",
-    "1024–65535 (excluyendo 7443 y 17581)",
-    "Aplicar",
-    "Restablecer enlace y código",
-    "El puerto debe estar entre 1024 y 65535 (excluyendo 7443 y 17581).",
-    "Mis dispositivos",
-    "Buscando dispositivos…",
-    "Aún no hay otros dispositivos. Abre TailRemote en otro equipo.",
-    "En línea",
-    "Visto recientemente",
-    "Conectar",
-    "Conectado",
-    "Mostrar",
-    "Conectar a {name}, en línea",
-    "Conectar a {name}, visto recientemente",
-    "Desbloq. remoto",
-    "Permitir transmisión y desbloqueo en la pantalla de bloqueo de Windows y avisos UAC",
-    "Iniciar con sesión",
-    "Según el sistema",
-    "Buscar actualizaciones…",
-    "Actualización disponible",
-    "Estás al día",
-    "TailRemote {version} es la versión más reciente.",
-    "Descargando actualización…",
-    "Verificando actualización…",
-    "Instalando actualización…",
-    "Añadir pantalla virtual",
-    "Quitar pantalla virtual",
-    "Instalar pantalla virtual",
-    "Instala el componente gratuito para crear una pantalla virtual adaptada a tu dispositivo.",
-    "Instalar",
-    "Cancelar",
-    "Descargando controlador…",
-    "Verificando SHA-256 y firma…",
-    "Instalando controlador (aprueba UAC)…",
-    "Escritorio remoto rápido y privado para Windows",
-    "Permitir desbloqueo remoto y control UAC (Recomendado)",
-    "Crear acceso directo en el escritorio",
-    "Cambiar…",
-    "Privacidad y términos",
-    "Instalar",
-    "Instalando TailRemote…",
-    "TailRemote se ha instalado",
-    "Abrir TailRemote",
-    "Desinstalar TailRemote",
-    "Elimina TailRemote, su servicio en segundo plano y su regla de firewall.",
-    "Desinstalar",
-    "Eliminando TailRemote…",
-    "TailRemote se ha eliminado.",
-    "Cerrar",
-    "Activa los certificados HTTPS en la consola de Tailscale",
-    "Abrir consola",
-    "Copiar para IA",
-    "Copiado · Pegar en IA",
-    "Sin conexión",
-    "Despertar",
-    "Paquete de activación enviado mediante {host}",
-    "Sin relé LAN",
-    "Error al despertar",
-    "ahora mismo",
-    "hace {n} min",
-    "hace {n} h",
-    "hace {n} d"
-};
-
-constexpr Table kPt = {
-    "TailRemote",
-    "Abrir TailRemote",
-    "Verificar atualizações…",
-    "Sair",
-    "Iniciando…",
-    "Offline",
-    "Sem tela",
-    "Pronto",
-    "{n} conectado(s)",
-    "Compartilhar este PC",
-    "Este PC",
-    "Iniciando o host do Windows…",
-    "Aguardando o host do Windows…",
-    "Escaneie com seu celular ou copie o link",
-    "Conectando ao Tailscale…",
-    "Conecte ou ative uma tela para compartilhar este PC.",
-    "Copiar link",
-    "Copiado",
-    "Rede direta",
-    "Permitir também Wi-Fi, EasyTier, NetBird ou WireGuard",
-    "Todas as interfaces ativas · escolha um endereço",
-    "Clique para alterar a porta",
-    "Porta da rede direta",
-    "1024–65535 (exceto 7443 e 17581)",
-    "Aplicar",
-    "Redefinir link e código",
-    "A porta deve estar entre 1024 e 65535 (exceto 7443 e 17581).",
-    "Meus dispositivos",
-    "Procurando dispositivos…",
-    "Ainda não há outros dispositivos. Abra o TailRemote em outro computador.",
-    "Online",
-    "Visto recentemente",
-    "Conectar",
-    "Conectado",
-    "Mostrar",
-    "Conectar a {name}, online",
-    "Conectar a {name}, visto recentemente",
-    "Desbloq. remoto",
-    "Permitir transmissão e desbloqueio na tela de bloqueio do Windows e avisos UAC",
-    "Iniciar com sessão",
-    "Seguir sistema",
-    "Verificar atualizações…",
-    "Atualização disponível",
-    "Tudo atualizado",
-    "O TailRemote {version} já é a versão mais recente.",
-    "Baixando atualização…",
-    "Verificando atualização…",
-    "Instalando atualização…",
-    "Adicionar tela virtual",
-    "Remover tela virtual",
-    "Instalar tela virtual",
-    "Instale o componente gratuito para criar uma tela virtual adaptada ao seu dispositivo.",
-    "Instalar",
-    "Cancelar",
-    "Baixando controlador…",
-    "Verificando SHA-256 e assinatura…",
-    "Instalando controlador (aprove o UAC)…",
-    "Área de trabalho remota rápida e privada para Windows",
-    "Permitir desbloqueio remoto e controle UAC (Recomendado)",
-    "Criar atalho na área de trabalho",
-    "Alterar…",
-    "Privacidade e termos",
-    "Instalar",
-    "Instalando o TailRemote…",
-    "TailRemote instalado",
-    "Abrir TailRemote",
-    "Desinstalar TailRemote",
-    "Remove o TailRemote, seu serviço em segundo plano e a regra de firewall.",
-    "Desinstalar",
-    "Removendo o TailRemote…",
-    "O TailRemote foi removido.",
-    "Fechar",
-    "Ative os certificados HTTPS no console do Tailscale",
-    "Abrir console",
-    "Copiar para IA",
-    "Copiado · Colar na IA",
-    "Offline",
-    "Acordar",
-    "Pacote de ativação enviado via {host}",
-    "Sem relé LAN",
-    "Falha ao acordar",
-    "agora",
-    "há {n} min",
-    "há {n} h",
-    "há {n} d"
-};
-
-static_assert(kEn[static_cast<size_t>(Key::Count) - 1] != nullptr, "kEn must cover all keys");
-static_assert(kZhHans[static_cast<size_t>(Key::DirectStatusNoInterface)] == nullptr,
-              "Non-English tables omit English-only technical errors and fall back to kEn");
-
-constexpr std::array<const Table*, kLangCount> kTables = {
-    &kEn, &kZhHans, &kZhHant, &kJa, &kKo, &kDe, &kFr, &kEs, &kPt
-};
+std::string_view lookupBlob(const LocaleBlob& blob, size_t index) {
+    if (index >= blob.count) return {};
+    const char* p = blob.data;
+    const char* end = blob.data + blob.size;
+    for (size_t i = 0; i < index; ++i) {
+        const void* nul = std::memchr(p, '\0', static_cast<size_t>(end - p));
+        if (!nul) return {};
+        p = static_cast<const char*>(nul) + 1;
+    }
+    const void* nul = std::memchr(p, '\0', static_cast<size_t>(end - p));
+    if (!nul) return {};
+    return std::string_view(p, static_cast<size_t>(static_cast<const char*>(nul) - p));
+}
 
 } // namespace
 
@@ -873,52 +937,21 @@ std::string normalizePreference(std::string_view pref) {
     if (isSupportedLanguage(pref)) return std::string(pref);
     std::string lower = toLowerAscii(pref);
     if (lower == "system") return "system";
-    if (lower.starts_with("zh-hant") || lower.starts_with("zh-tw") ||
-        lower.starts_with("zh-hk") || lower.starts_with("zh-mo") ||
-        lower.starts_with("zh_hant") || lower.starts_with("zh_tw") || lower.starts_with("zh_hk"))
-        return "zh-Hant";
-    if (lower.starts_with("zh")) return "zh-Hans";
-    if (lower.starts_with("ja")) return "ja";
-    if (lower.starts_with("ko")) return "ko";
-    if (lower.starts_with("de")) return "de";
-    if (lower.starts_with("fr")) return "fr";
-    if (lower.starts_with("es")) return "es";
-    if (lower.starts_with("pt")) return "pt";
-    if (lower.starts_with("en")) return "en";
+    if (const char* matched = matchLangTag(lower, true)) return matched;
     return "system";
 }
 
 std::string detectSystemLanguage() {
+#ifdef _WIN32
     wchar_t buf[LOCALE_NAME_MAX_LENGTH]{};
-    // Prefer user UI language first (matches Windows display language).
     LANGID langId = GetUserDefaultUILanguage();
     if (LCIDToLocaleName(MAKELCID(langId, SORT_DEFAULT), buf, LOCALE_NAME_MAX_LENGTH, 0) > 0) {
-        std::string tag = toLowerAscii(toUtf8(buf));
-        if (tag.starts_with("zh-hant") || tag.starts_with("zh-tw") ||
-            tag.starts_with("zh-hk") || tag.starts_with("zh-mo"))
-            return "zh-Hant";
-        if (tag.starts_with("zh")) return "zh-Hans";
-        if (tag.starts_with("ja")) return "ja";
-        if (tag.starts_with("ko")) return "ko";
-        if (tag.starts_with("de")) return "de";
-        if (tag.starts_with("fr")) return "fr";
-        if (tag.starts_with("es")) return "es";
-        if (tag.starts_with("pt")) return "pt";
-        if (tag.starts_with("en")) return "en";
+        if (const char* matched = matchLangTag(toLowerAscii(toUtf8(buf)), false)) return matched;
     }
     if (GetUserDefaultLocaleName(buf, LOCALE_NAME_MAX_LENGTH) > 0) {
-        std::string tag = toLowerAscii(toUtf8(buf));
-        if (tag.starts_with("zh-hant") || tag.starts_with("zh-tw") ||
-            tag.starts_with("zh-hk") || tag.starts_with("zh-mo"))
-            return "zh-Hant";
-        if (tag.starts_with("zh")) return "zh-Hans";
-        if (tag.starts_with("ja")) return "ja";
-        if (tag.starts_with("ko")) return "ko";
-        if (tag.starts_with("de")) return "de";
-        if (tag.starts_with("fr")) return "fr";
-        if (tag.starts_with("es")) return "es";
-        if (tag.starts_with("pt")) return "pt";
+        if (const char* matched = matchLangTag(toLowerAscii(toUtf8(buf)), false)) return matched;
     }
+#endif
     return "en";
 }
 
@@ -932,9 +965,10 @@ std::wstring tr(std::string_view lang, Key key) {
     std::string resolved = (lang == "system" || lang.empty()) ? detectSystemLanguage() : std::string(lang);
     int idx = langIndex(resolved);
     size_t k = static_cast<size_t>(key);
-    if (k >= static_cast<size_t>(Key::Count)) return {};
-    const char* s = (*kTables[idx])[k];
-    return toWide(s ? s : (*kTables[0])[k]);
+    if (k >= kKeyCount) return {};
+    std::string_view s = lookupBlob(kBlobs[idx], k);
+    if (s.empty() && idx != 0) s = lookupBlob(kBlobs[0], k);
+    return toWide(s);
 }
 
 std::wstring format(std::wstring tmpl, std::wstring_view token, std::wstring_view value) {
@@ -948,18 +982,63 @@ std::wstring format(std::wstring tmpl, std::wstring_view token, std::wstring_vie
 
 std::wstring toWide(std::string_view utf8) {
     if (utf8.empty()) return {};
+#ifdef _WIN32
     int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), nullptr, 0);
-    std::wstring out(std::max(0, n), L'\0');
+    std::wstring out((std::max)(0, n), L'\0');
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), out.data(), n);
     return out;
+#else
+    std::wstring out;
+    out.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size();) {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        uint32_t cp = 0xFFFDu;
+        if (c < 0x80u) { cp = c; i += 1; }
+        else if ((c & 0xE0u) == 0xC0u && i + 1 < utf8.size()) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu); i += 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < utf8.size()) {
+            cp = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu); i += 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < utf8.size()) {
+            cp = ((c & 0x07u) << 18) | ((static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(utf8[i + 3]) & 0x3Fu); i += 4;
+        } else { i += 1; }
+        out.push_back(static_cast<wchar_t>(cp));
+    }
+    return out;
+#endif
 }
 
 std::string toUtf8(std::wstring_view wide) {
     if (wide.empty()) return {};
+#ifdef _WIN32
     int n = WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(std::max(0, n), '\0');
+    std::string out((std::max)(0, n), '\0');
     if (n > 0) WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), out.data(), n, nullptr, nullptr);
     return out;
+#else
+    std::string out;
+    out.reserve(wide.size());
+    for (wchar_t wc : wide) {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp <= 0x7Fu) { out.push_back(static_cast<char>(cp)); }
+        else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+#endif
 }
 
 } // namespace tv::i18n

@@ -76,10 +76,69 @@ const TOUCH_CURSORS = {
   },
 };
 
+export function createWeakNetworkDetector({ warmupTicks = 5, requiredStreak = 4 } = {}) {
+  let ticks = 0;
+  let streak = 0;
+  let triggered = false;
+  return {
+    reset() {
+      ticks = 0;
+      streak = 0;
+      triggered = false;
+    },
+    sample({ rttMs = null, lossPct = 0, pktsDelta = 0, framesDroppedDelta = 0, canTrigger = true } = {}) {
+      if (triggered) return { trigger: false, congested: false, streak };
+      ticks++;
+      if (ticks <= warmupTicks) {
+        streak = 0;
+        return { trigger: false, congested: false, streak: 0 };
+      }
+      const pkts = Number.isFinite(pktsDelta) ? pktsDelta : 0;
+      const loss = Number.isFinite(lossPct) ? lossPct : 0;
+      const rtt = Number.isFinite(rttMs) ? rttMs : null;
+      const dropped = Number.isFinite(framesDroppedDelta) ? framesDroppedDelta : 0;
+      const congested =
+        (pkts >= 20 && loss >= 5) ||
+        (rtt !== null && rtt >= 220 && pkts >= 10) ||
+        (dropped >= 5 && pkts >= 10);
+      if (congested) {
+        streak++;
+        if (streak >= requiredStreak) {
+          if (!canTrigger) return { trigger: false, congested: true, streak };
+          triggered = true;
+          return { trigger: true, congested: true, streak };
+        }
+        return { trigger: false, congested: true, streak };
+      }
+      streak = 0;
+      return { trigger: false, congested: false, streak: 0 };
+    },
+  };
+}
+
+export function resolveSlowConnectActions({
+  ice = 'new',
+  pkts = 0,
+  decoded = 0,
+  codecMime = '',
+  codecPref = 'auto',
+  dataSaver = false,
+  canH264 = true,
+} = {}) {
+  const iceReady = ice === 'connected' || ice === 'completed';
+  const decodeStalled = iceReady && pkts > 0 && decoded === 0;
+  const alreadyH264 = codecPref === 'H264' || /h264/i.test(codecMime || '');
+  return {
+    showDataSaver: !dataSaver,
+    showFallbackH264: Boolean(decodeStalled && canH264 && !alreadyH264),
+  };
+}
+
 export let hostUpdating = false;
 export let completedUpdateVersion = null;
 export let receiveHostUpdate;
 export let refreshHud;
+export let resetWeakNetworkDetector;
 export let showConnection;
 export let clearSlowConnect;
 export let startSlowConnectDiag;
@@ -101,6 +160,7 @@ export function initOverlay({
   getRtcStats,
   refreshRtcStats,
   recordRtcStats,
+  readInboundVideoDiag,
   clearConnectOverlay,
   reveal,
   load,
@@ -114,6 +174,8 @@ export function initOverlay({
   let hudPath = '';
   let hudPathSession = null;
   let hudPathFetchedAt = 0;
+  const weakNet = createWeakNetworkDetector();
+  let weakNetSession = null;
   let lastAIDiag = null;
   let aiCopyResetTimer = null;
   let slowConnectTimer;
@@ -205,6 +267,11 @@ export function initOverlay({
     }
   }
 
+  resetWeakNetworkDetector = () => {
+    weakNet.reset();
+    weakNetSession = getCurrent() || null;
+  };
+
   refreshHud = () => {
     clearInterval(hudTimer);
     hudPrev = null;
@@ -223,10 +290,20 @@ export function initOverlay({
         setRevealRelayState('');
         hudPath = '';
         hudPathSession = null;
+        if (weakNetSession !== null) {
+          weakNet.reset();
+          weakNetSession = null;
+        }
         return;
+      }
+      if (session !== weakNetSession) {
+        weakNet.reset();
+        weakNetSession = session;
       }
       if (session.pc.connectionState === 'disconnected' || session.pc.connectionState === 'failed') {
         setRevealNetState('err');
+        weakNet.reset();
+        weakNetSession = null;
         return;
       }
       if (session.id) {
@@ -258,15 +335,19 @@ export function initOverlay({
         const bytes = videoIn.bytesReceived ?? 0;
         const recv = videoIn.packetsReceived ?? 0;
         const lost = videoIn.packetsLost ?? 0;
-        let mbps = null, lossPct = 0;
+        const dropped = videoIn.framesDropped ?? 0;
+        let mbps = null, lossPct = 0, pktsDelta = 0, framesDroppedDelta = 0, hasDelta = false;
         if (hudPrev && hudPrev.session === session && now > hudPrev.now) {
+          hasDelta = true;
           const dt = (now - hudPrev.now) / 1000;
           mbps = ((bytes - hudPrev.bytes) * 8) / (dt * 1e6);
           const dRecv = Math.max(0, recv - hudPrev.recv);
           const dLost = Math.max(0, lost - hudPrev.lost);
-          lossPct = dRecv + dLost > 0 ? (dLost * 100) / (dRecv + dLost) : 0;
+          pktsDelta = dRecv + dLost;
+          lossPct = pktsDelta > 0 ? (dLost * 100) / pktsDelta : 0;
+          framesDroppedDelta = Math.max(0, dropped - hudPrev.dropped);
         }
-        hudPrev = { session, now, bytes, recv, lost };
+        hudPrev = { session, now, bytes, recv, lost, dropped };
         const fps = Number.isFinite(videoIn.framesPerSecond) ? Math.round(videoIn.framesPerSecond) : null;
         const rtt = Number.isFinite(pair?.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : null;
         const barState =
@@ -276,6 +357,32 @@ export function initOverlay({
               ? 'warn'
               : 'ok';
         setRevealNetState(barState);
+        if (hasDelta && session.pc.connectionState === 'connected') {
+          const prefs = getPrefs();
+          const transfer = getTransfer?.();
+          const canShow = Boolean(prefs && transfer && !transfer.hasActionToast?.());
+          const check = weakNet.sample({
+            rttMs: rtt,
+            lossPct,
+            pktsDelta,
+            framesDroppedDelta,
+            canTrigger: canShow,
+          });
+          if (check.trigger) {
+            if (!prefs.dataSaver) {
+              transfer.showToast(t('net.slowHint'), {
+                actionLabel: t('panel.dataSaver'),
+                onAction: () => {
+                  getPanels()?.setDataSaver?.(true);
+                  transfer.hideToast?.();
+                },
+                autoHideMs: 12000,
+              });
+            } else {
+              transfer.showToast(t('net.slowHintCheckRelay'), { autoHideMs: 10000 });
+            }
+          }
+        }
         if (!getPrefs()?.hud) return;
         const relayLabel = hudPath.startsWith('relay:') ? formatNetworkPath(hudPath) : null;
         const parts = [
@@ -322,6 +429,7 @@ export function initOverlay({
     ];
     if (prefs) statusParts.push(`codec=${prefs.codec}, fps=${prefs.fps}, mode=${prefs.dataSaver ? 'dataSaver' : 'auto'}`);
     if (host?.networkPath) statusParts.push(`path=${host.networkPath}`);
+    if (host?.virtualDisplayDriverDisabled) statusParts.push('vdd=disabled');
     if (rtcStats) statusParts.push(rtcStats);
     const status = redactToken(statusParts.join(', '));
     if (isZh) {
@@ -342,6 +450,7 @@ export function initOverlay({
     $('switchDirection').hidden = true;
     $('keepDirection').hidden = true;
     $('addVirtualButton').hidden = true;
+    $('dataSaverButton').hidden = true;
     $('fallbackH264Button').hidden = true;
     $('reconnect').hidden = !failed;
     const copyBtn = $('copyForAI');
@@ -366,6 +475,7 @@ export function initOverlay({
     clearInterval(slowConnectPoll);
     slowConnectTimer = null;
     slowConnectPoll = null;
+    $('dataSaverButton').hidden = true;
     $('fallbackH264Button').hidden = true;
   };
 
@@ -377,34 +487,37 @@ export function initOverlay({
         return;
       }
       const ice = session.pc.iceConnectionState || 'new';
-      let pkts = 0;
-      let decoded = 0;
-      try {
-        const report = await session.pc.getStats();
-        recordRtcStats?.(report, session.pc);
-        for (const s of report.values()) {
-          if (s.type === 'inbound-rtp' && s.kind === 'video') {
-            pkts = s.packetsReceived || 0;
-            decoded = s.framesDecoded || 0;
-            break;
-          }
-        }
-      } catch {}
+      const diag = await readInboundVideoDiag?.(session.pc);
+      const pkts = diag?.packetsReceived || 0;
+      const decoded = diag?.framesDecoded || 0;
+      const codecMime = diag?.codec || '';
       if (hostUpdating || getCurrent() !== session || $('connection').hidden || $('connection').classList.contains('failed')) return;
       const sub = $('connectionSub');
       if (ice !== 'connected' && ice !== 'completed') {
-        sub.textContent = t('conn.diagIce', { state: ice });
+        sub.textContent = t('conn.diagIce');
       } else if (pkts === 0) {
         sub.textContent = t('conn.diagNoVideo');
       } else {
-        sub.textContent = t('conn.diagDecode', { pkts, decoded });
+        sub.textContent = t('conn.diagDecode');
       }
       sub.hidden = false;
       const host = getHost();
       const prefs = getPrefs();
       const hostCodecs = Array.isArray(host?.codecs) ? host.codecs : [];
       const canH264 = hostCodecs.length === 0 || hostCodecs.includes('H264');
-      $('fallbackH264Button').hidden = !(prefs && canH264 && (prefs.codec !== 'H264' || !prefs.dataSaver));
+      const actions = prefs
+        ? resolveSlowConnectActions({
+            ice,
+            pkts,
+            decoded,
+            codecMime,
+            codecPref: prefs.codec,
+            dataSaver: prefs.dataSaver,
+            canH264,
+          })
+        : { showDataSaver: false, showFallbackH264: false };
+      $('dataSaverButton').hidden = !actions.showDataSaver;
+      $('fallbackH264Button').hidden = !actions.showFallbackH264;
     };
     slowConnectTimer = setTimeout(() => {
       slowConnectTimer = null;

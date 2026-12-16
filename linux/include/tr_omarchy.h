@@ -22,7 +22,11 @@ typedef struct {
     char color8[16]; /* muted / bright black */
 } tr_omarchy_theme_t;
 
-/* Read ~/.config/omarchy/current/theme/colors.toml if present. */
+/* Resolve the Omarchy base directory containing omarchy/current/theme/colors.toml
+ * or omarchy/current ($XDG_STATE_HOME / ~/.local/state first, then $XDG_CONFIG_HOME / ~/.config). */
+bool tr_omarchy_resolve_base(char *out, size_t cap);
+
+/* Read Omarchy current theme colors.toml if present. */
 bool tr_omarchy_read_theme(tr_omarchy_theme_t *out);
 
 /* Read an explicit Omarchy colors.toml file (e.g. for preview rendering or testing). */
@@ -41,10 +45,6 @@ pid_t tr_omarchy_copy_text_spawn(const char *text);
 
 /* Copy UTF-8 text via wl-copy and wait (with bounded timeout) for exit status 0. */
 bool tr_omarchy_copy_text(const char *text);
-
-/* Copy prompt via wl-copy and launch interactive AI CLI in terminal if available.
- * Returns >0 if terminal+CLI exec succeeded, 0 if copied to clipboard only, -1 if both failed. */
-int tr_omarchy_launch_ai_fix(const char *prompt, char *out_cli, size_t cli_cap);
 
 /* Non-blocking variant for UI threads: spawns wl-copy (returning its PID via *out_copy_pid)
  * and launches the interactive AI CLI in terminal without blocking (returning any intermediate

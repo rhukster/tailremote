@@ -14,7 +14,7 @@ enum class Key {
     // Tray & general
     AppTitle,
     TrayOpen,
-    TrayCheckUpdates,
+    TrayUpdateAvailableFmt, // "Update Available (v{version})…"
     TrayQuit,
 
     // Panel header & status
@@ -54,6 +54,7 @@ enum class Key {
     DeviceLastSeenOnline,
     DeviceConnectBtn,
     DeviceConnected,
+    DeviceControlling,
     DeviceShowBtn,
     DeviceAccessibleOnlineFmt,   // "Connect to {name}, online"
     DeviceAccessibleLastSeenFmt, // "Connect to {name}, last seen online"

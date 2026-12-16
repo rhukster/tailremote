@@ -56,6 +56,29 @@ void tailrtc_rtp_sender_set_playout_delay(tailrtc_rtp_sender_t *sender,
     sender->playout_delay_ext_id = (ext_id >= 1u && ext_id <= 14u) ? ext_id : 0u;
 }
 
+void tailrtc_rtp_sender_set_playout_delay_bounds(tailrtc_rtp_sender_t *sender,
+                                                 unsigned min_10ms,
+                                                 unsigned max_10ms)
+{
+    if (!sender) {
+        return;
+    }
+    unsigned packed = ((min_10ms & 0xFFFu) << 12) | (max_10ms & 0xFFFu);
+    atomic_store_explicit(&sender->playout_delay_packed, packed, memory_order_relaxed);
+}
+
+void tailrtc_rtp_sender_update_playout_delay(tailrtc_rtp_sender_t *sender,
+                                             double rtt_ms)
+{
+    if (!sender || !(rtt_ms > 0.0)) {
+        return;
+    }
+    unsigned max_10ms = (rtt_ms < 3.0) ? 0u : (rtt_ms < 15.0) ? 2u : (rtt_ms >= 20.0) ? 10u : 0xFFFFu;
+    if (max_10ms <= 0xFFFu) {
+        tailrtc_rtp_sender_set_playout_delay_bounds(sender, 0u, max_10ms);
+    }
+}
+
 void tailrtc_rtp_sender_set_twcc(tailrtc_rtp_sender_t *sender,
                                  uint8_t ext_id)
 {
@@ -137,11 +160,13 @@ static size_t write_rtp_header(const tailrtc_rtp_sender_t *sender,
 
     size_t pos = 16u;
     if (has_pd) {
-        /* RFC 8285 1-byte header extension: playout-delay (min=0ms, max=0ms) */
+        unsigned packed = atomic_load_explicit(&sender->playout_delay_packed, memory_order_relaxed);
+        uint16_t min_d = (uint16_t)((packed >> 12) & 0xFFFu);
+        uint16_t max_d = (uint16_t)(packed & 0xFFFu);
         dst[pos++] = (uint8_t)((sender->playout_delay_ext_id << 4) | 2u); /* L=2 -> 3 bytes */
-        dst[pos++] = 0x00u;
-        dst[pos++] = 0x00u;
-        dst[pos++] = 0x00u;
+        dst[pos++] = (uint8_t)((min_d >> 4) & 0xFFu);
+        dst[pos++] = (uint8_t)(((min_d & 0x0Fu) << 4) | ((max_d >> 8) & 0x0Fu));
+        dst[pos++] = (uint8_t)(max_d & 0xFFu);
     }
     if (has_twcc) {
         /* RFC 8285 1-byte header extension: transport-wide-cc (2-byte seq, stamped on wire send) */

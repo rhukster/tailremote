@@ -4,27 +4,38 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
-    paths-ignore:
-      - 'README.md'
-      - 'README.*.md'
-      - 'SECURITY.md'
-      - 'CHANGELOG.md'
-      - 'docs/**'
-      - 'macos/**'
-      - 'scripts/extract-changelog.py'
-      - '.github/workflows/close-prs.yml'
-      - '.github/workflows/release.yml'
-      - '.github/workflows/ci-checks.yml'
+    paths:
+      - 'windows/**'
+      - 'tailrtc/**'
+      - 'shared/**'
+      - 'web/**'
+      - 'scripts/minify-web.py'
+      - 'scripts/minify_web_assets.py'
+      - 'tests/windows/**'
+      - '.github/workflows/build-windows.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'windows/**'
+      - 'tailrtc/**'
+      - 'shared/**'
+      - 'web/**'
+      - 'scripts/minify-web.py'
+      - 'scripts/minify_web_assets.py'
+      - 'tests/windows/**'
+      - '.github/workflows/build-windows.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  ESBUILD_VERSION: '0.28.2'
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: true
 
 jobs:
   build-windows:
@@ -43,18 +54,22 @@ jobs:
       - name: Install esbuild for AST web minification
         shell: pwsh
         run: |
-          npm install -g esbuild
+          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION"
           $npmRoot = (npm root -g).Trim()
+          $resolved = $null
           foreach ($cand in @(
             (Join-Path $npmRoot 'esbuild\node_modules\@esbuild\win32-x64\esbuild.exe'),
             (Join-Path $npmRoot '@esbuild\win32-x64\esbuild.exe')
           )) {
             if (Test-Path -LiteralPath $cand) {
-              "ESBUILD_PATH=$cand" >> $env:GITHUB_ENV
+              $resolved = $cand
               break
             }
           }
-          esbuild --version
+          if (-not $resolved) { throw "Pinned esbuild binary not found under $npmRoot" }
+          $actual = (& $resolved --version).Trim()
+          if ($actual -ne $env:ESBUILD_VERSION) { throw "Expected esbuild $env:ESBUILD_VERSION, got $actual" }
+          "ESBUILD_PATH=$resolved" >> $env:GITHUB_ENV
 
       - name: Resolve build version
         id: meta

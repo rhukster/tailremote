@@ -1,7 +1,6 @@
 #include "tailrtc_internal.h"
 #include "test_common.h"
 
-#include <mbedtls/md.h>
 #include <string.h>
 
 static void wr16(uint8_t *p, uint16_t v)
@@ -23,9 +22,7 @@ static void append_mi_sha1(uint8_t *buf, size_t *pos_io, const char *pwd)
     size_t pos = *pos_io;
     wr16(buf + 2, (uint16_t)(pos - 20u + 24u));
     uint8_t mi[20];
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
-    CHECK(md != NULL);
-    CHECK(mbedtls_md_hmac(md, (const unsigned char *)pwd, strlen(pwd), buf, pos, mi) == 0);
+    CHECK(tailrtc_hmac_sha1((const uint8_t *)pwd, strlen(pwd), buf, pos, mi) == 0);
     wr16(buf + pos, 0x0008u);
     wr16(buf + pos + 2u, 20u);
     memcpy(buf + pos + 4u, mi, 20u);
@@ -37,9 +34,7 @@ static void append_mi_sha256(uint8_t *buf, size_t *pos_io, const char *pwd)
     size_t pos = *pos_io;
     wr16(buf + 2, (uint16_t)(pos - 20u + 36u));
     uint8_t mi256[32];
-    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    CHECK(md != NULL);
-    CHECK(mbedtls_md_hmac(md, (const unsigned char *)pwd, strlen(pwd), buf, pos, mi256) == 0);
+    CHECK(tailrtc_hmac_sha256((const uint8_t *)pwd, strlen(pwd), buf, pos, mi256) == 0);
     wr16(buf + pos, 0x001Cu);
     wr16(buf + pos + 2u, 32u);
     memcpy(buf + pos + 4u, mi256, 32u);
