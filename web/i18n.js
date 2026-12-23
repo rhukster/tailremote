@@ -1,4 +1,4 @@
-export const I18N_VERSION = '71447acfe6fd';
+export const I18N_VERSION = '7b5fcc04e517';
 
 export const SUPPORTED_LOCALES = [
   'en',
@@ -76,6 +76,7 @@ const EN_DICT = {
   "conn.noWebRTC": "This browser does not support WebRTC.",
   "conn.directionSwitched": "Control switched to the other desktop.",
   "conn.lost": "Connection lost.",
+  "conn.sessionLocked": "Windows is locked. Unlock it on the host or enable Remote Unlock.",
   "conn.reverseControl": "{name} is controlling this device. Switching will disconnect its remote desktop sessions with this device.",
   "conn.kept": "Existing connection kept.",
   "toolbar.aria": "Desktop controls",
@@ -118,6 +119,8 @@ const EN_DICT = {
   "sas.requiresUnlock": "Enable Remote Unlock in the Windows TailRemote app to send Ctrl+Alt+Del.",
   "panel.advanced": "Advanced & diagnostics",
   "panel.codec": "Codec",
+  "panel.hdr": "HDR",
+  "panel.swapCtrlCmd": "Swap Ctrl / Cmd",
   "panel.automatic": "Automatic",
   "panel.automaticCodec": "Automatic ({codec})",
   "panel.relayFixAction": "Copy AI fix prompt",
@@ -446,11 +449,34 @@ export function localizeError(raw, code, status) {
   if (code === 'reverse-control') {
     return 'Another device is already controlling this host.';
   }
+  if (code === 'session-locked') {
+    return t('conn.sessionLocked');
+  }
   const msg = typeof raw === 'string' ? raw.trim() : '';
-  if (!msg) return status ? `Request failed (${status}).` : 'File upload failed.';
-  return msg;
+  if (!msg) return status ? 'Request failed. Please try again.' : 'File upload failed.';
+  if (/\bsha-?256\b/i.test(msg) || /\b[0-9a-f]{64}\b/i.test(msg)) {
+    return 'Could not verify the downloaded file. Please try again.';
+  }
+  if (
+    /\bhttp(?:\s+status(?:\s+code)?)?\s+\d{3}\b/i.test(msg) ||
+    /\bstatus(?:\s+code)?\s*[:=]?\s*\d{3}\b/i.test(msg)
+  ) {
+    return 'The host could not complete the request. Please try again.';
+  }
+  const cleaned = msg
+    .replace(/\s*\(\s*(?:-?\d+|0x[0-9a-f]+)\s*\)/gi, '')
+    .replace(/\s+\./g, '.')
+    .trim();
+  if (
+    !cleaned ||
+    /\b(?:coregraphics|cgerror|kcgerror|osstatus|hresult|nserror|nscocoaerrordomain|errno)\b/i.test(cleaned) ||
+    /\b0x[0-9a-f]{4,}\b/i.test(cleaned)
+  ) {
+    return 'The host could not complete the request. Please try again.';
+  }
+  return cleaned;
 }
 
-export function localizeUnexpectedResponse(status) {
-  return `Host returned an unexpected response (${status}).`;
+export function localizeUnexpectedResponse() {
+  return 'Host returned an unexpected response.';
 }

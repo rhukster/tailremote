@@ -186,7 +186,7 @@ tailrtc_sctp_t *tailrtc_sctp_create(const tailrtc_sctp_config_t *cfg)
     sctp->cfg = *cfg;
     if (sctp->cfg.local_port == 0) sctp->cfg.local_port = 5000u;
     if (sctp->cfg.remote_port == 0) sctp->cfg.remote_port = 5000u;
-    sctp->state = SCTP_STATE_CLOSED;
+    sctp->state = sctp->cfg.is_client ? SCTP_STATE_CLOSED : SCTP_STATE_LISTEN;
     sctp->peer_a_rwnd = SCTP_DEFAULT_RWND;
     sctp->cwnd = 65536u;
     sctp->ssthresh = SCTP_DEFAULT_RWND;
@@ -309,6 +309,9 @@ int tailrtc_sctp_feed_packet(tailrtc_sctp_t *sctp, const uint8_t *pkt, size_t le
                 }
             }
         } else if (ctype == SCTP_CHUNK_COOKIE_ECHO) {
+            if (sctp->state == SCTP_STATE_CLOSED) {
+                return -4;
+            }
             if (rx_vtag != sctp->local_vtag || body_len != SCTP_COOKIE_SIZE) {
                 return -4;
             }
@@ -480,9 +483,9 @@ void tailrtc_sctp_tick(tailrtc_sctp_t *sctp, uint64_t now_ms)
     sctp_flush_tx(sctp, now_ms);
 }
 
-int tailrtc_sctp_enqueue_text(tailrtc_sctp_t *sctp, const char *utf8, size_t len)
+static int sctp_enqueue_user(tailrtc_sctp_t *sctp, const uint8_t *data, size_t len, bool is_binary)
 {
-    if (!sctp || (!utf8 && len > 0) || len > TAILRTC_SCTP_MAX_MSG_SIZE) {
+    if (!sctp || (!data && len > 0) || len > TAILRTC_SCTP_MAX_MSG_SIZE) {
         return -1;
     }
     if (!atomic_load_explicit(&sctp->dc_open_atomic, memory_order_acquire)) {
@@ -502,10 +505,10 @@ int tailrtc_sctp_enqueue_text(tailrtc_sctp_t *sctp, const char *utf8, size_t len
     if (len > 0) {
         uint32_t first = SCTP_TX_MSG_BUF_CAP - bpos;
         if (first >= (uint32_t)len) {
-            memcpy(sctp->tx_msg_buf + bpos, utf8, len);
+            memcpy(sctp->tx_msg_buf + bpos, data, len);
         } else {
-            memcpy(sctp->tx_msg_buf + bpos, utf8, first);
-            memcpy(sctp->tx_msg_buf, utf8 + first, len - first);
+            memcpy(sctp->tx_msg_buf + bpos, data, first);
+            memcpy(sctp->tx_msg_buf, data + first, len - first);
         }
         sctp->tx_buf_head += (uint32_t)len;
     }
@@ -513,11 +516,25 @@ int tailrtc_sctp_enqueue_text(tailrtc_sctp_t *sctp, const char *utf8, size_t len
     sctp_tx_msg_desc_t *d = &sctp->tx_msgs[sctp->tx_msg_head % SCTP_TX_MSG_RING_CAP];
     d->buf_offset = bpos;
     d->len = (uint32_t)len;
-    d->ppid = (len == 0u) ? SCTP_PPID_STRING_EMPTY : SCTP_PPID_STRING;
+    if (is_binary) {
+        d->ppid = (len == 0u) ? SCTP_PPID_BINARY_EMPTY : SCTP_PPID_BINARY;
+    } else {
+        d->ppid = (len == 0u) ? SCTP_PPID_STRING_EMPTY : SCTP_PPID_STRING;
+    }
     d->stream_id = sid;
     sctp->tx_msg_head++;
     tailrtc_mutex_unlock(&sctp->tx_msg_lock);
     return 0;
+}
+
+int tailrtc_sctp_enqueue_text(tailrtc_sctp_t *sctp, const char *utf8, size_t len)
+{
+    return sctp_enqueue_user(sctp, (const uint8_t *)utf8, len, false);
+}
+
+int tailrtc_sctp_enqueue_binary(tailrtc_sctp_t *sctp, const uint8_t *data, size_t len)
+{
+    return sctp_enqueue_user(sctp, data, len, true);
 }
 
 int tailrtc_sctp_send_message(tailrtc_sctp_t *sctp,

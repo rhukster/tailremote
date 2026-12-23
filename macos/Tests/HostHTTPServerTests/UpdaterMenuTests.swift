@@ -125,6 +125,7 @@ final class UpdaterMenuTests: XCTestCase {
 
     override func tearDown() async throws {
         StubUpdaterURLProtocol.installHandler(nil)
+        NonModalAlert.dismiss(tag: "update-available")
         delegate?.mainWindow?.window?.close()
         for window in NSApp.windows where !initialWindowIDs.contains(ObjectIdentifier(window)) {
             if window.level == .floating {
@@ -330,6 +331,28 @@ final class UpdaterMenuTests: XCTestCase {
         try clickMenuItem(titled: AppLanguage.t("menu.updateAvailable", ["version": version]))
 
         XCTAssertTrue(delegate.mainWindow?.window?.isVisible == true)
+        let alert = try XCTUnwrap(NonModalAlert.activeAlert(tag: "update-available"))
+        XCTAssertEqual(alert.messageText, AppLanguage.t("update.availableTitle", ["version": version]))
+        XCTAssertEqual(alert.informativeText, "Test release notes")
+        XCTAssertEqual(alert.buttons.map(\.title), [AppLanguage.t("update.now"), AppLanguage.t("update.later")])
+        XCTAssertEqual(updater.availableRelease?.version, version)
+
+        // Clicking a second time while visible must not create a duplicate alert.
+        try clickMenuItem(titled: AppLanguage.t("menu.updateAvailable", ["version": version]))
+        XCTAssertTrue(NonModalAlert.activeAlert(tag: "update-available") === alert)
+
+        // Clicking Later dismisses the alert and keeps the update icon intact.
+        XCTAssertTrue(NonModalAlert.clickButton(tag: "update-available", index: 1))
+        XCTAssertNil(NonModalAlert.activeAlert(tag: "update-available"))
+        XCTAssertEqual(updater.availableRelease?.version, version)
+        XCTAssertTrue(hubViewController?.currentFooterUpdateView is HubActionControl)
+
+        // Reopen via footer icon and confirm Update Now to start download.
+        let footerBtn = try XCTUnwrap(hubViewController?.currentFooterUpdateView as? HubActionControl)
+        footerBtn.onClick?()
+        XCTAssertNotNil(NonModalAlert.activeAlert(tag: "update-available"))
+        XCTAssertTrue(NonModalAlert.clickButton(tag: "update-available", index: 0))
+
         if case .downloading(let activeVersion, _) = updater.state {
             XCTAssertEqual(activeVersion, version)
         } else {
@@ -427,6 +450,7 @@ final class UpdaterMenuTests: XCTestCase {
 
         await updater.checkForUpdates(manual: false, showAlerts: false)
         try clickMenuItem(titled: AppLanguage.t("menu.updateAvailable", ["version": version]))
+        XCTAssertTrue(NonModalAlert.clickButton(tag: "update-available", index: 0))
         let started = await waitUntil { downloadStarted.value }
         XCTAssertTrue(started, "Expected download to start")
 
@@ -452,5 +476,64 @@ final class UpdaterMenuTests: XCTestCase {
         let menu = NSMenu()
         delegate.menuNeedsUpdate(menu)
         XCTAssertFalse(menu.items.contains { $0.title == AppLanguage.t("menu.checkUpdates") || $0.title.contains(version) })
+    }
+
+    func testArm64XzOTASelectedOnMacOS14PlusAndFallsBackToZipOnMacOS13() throws {
+        let zipURL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64.zip"
+        let zipSha = String(repeating: "a", count: 64)
+        let xzURL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64.tar.xz"
+        let xzSha = String(repeating: "b", count: 64)
+        let xzArm64URL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64-bcj.tar.xz"
+        let xzArm64Sha = String(repeating: "c", count: 64)
+
+        let arm64OnlyPayload: [String: Any] = [
+            "version": "2.4.0",
+            "notes": "Test release notes",
+            "platforms": [
+                "macos": [
+                    "version": "2.4.0",
+                    "url": zipURL,
+                    "sha256": zipSha,
+                    "xzArm64Url": xzArm64URL,
+                    "xzArm64Sha256": xzArm64Sha,
+                ],
+            ],
+        ]
+        let arm64Manifest = try UpdateManifest(data: JSONSerialization.data(withJSONObject: arm64OnlyPayload))
+        let installed = try XCTUnwrap(InstalledAppBundle.resolve(executableURL: defaultExecutableURL))
+
+        let macOS13 = OperatingSystemVersion(majorVersion: 13, minorVersion: 6, patchVersion: 9)
+        let macOS14 = OperatingSystemVersion(majorVersion: 14, minorVersion: 0, patchVersion: 0)
+        let macOS15 = OperatingSystemVersion(majorVersion: 15, minorVersion: 2, patchVersion: 0)
+
+        XCTAssertFalse(AppUpdater.supportsArm64XzOTA(osVersion: macOS13))
+        XCTAssertTrue(AppUpdater.supportsArm64XzOTA(osVersion: macOS14))
+        XCTAssertTrue(AppUpdater.supportsArm64XzOTA(osVersion: macOS15))
+
+        let release13 = try XCTUnwrap(updater.release(from: arm64Manifest, installed: installed, osVersion: macOS13))
+        XCTAssertEqual(release13.urls.map(\.absoluteString), [zipURL])
+        XCTAssertEqual(release13.sha256, zipSha)
+
+        let release14 = try XCTUnwrap(updater.release(from: arm64Manifest, installed: installed, osVersion: macOS14))
+        XCTAssertEqual(release14.urls.map(\.absoluteString), [xzArm64URL])
+        XCTAssertEqual(release14.sha256, xzArm64Sha)
+
+        let legacyXzPayload: [String: Any] = [
+            "version": "2.4.0",
+            "notes": "Test release notes",
+            "platforms": [
+                "macos": [
+                    "version": "2.4.0",
+                    "url": zipURL,
+                    "sha256": zipSha,
+                    "xzUrl": xzURL,
+                    "xzSha256": xzSha,
+                ],
+            ],
+        ]
+        let legacyManifest = try UpdateManifest(data: JSONSerialization.data(withJSONObject: legacyXzPayload))
+        let legacy13 = try XCTUnwrap(updater.release(from: legacyManifest, installed: installed, osVersion: macOS13))
+        XCTAssertEqual(legacy13.urls.map(\.absoluteString), [xzURL])
+        XCTAssertEqual(legacy13.sha256, xzSha)
     }
 }

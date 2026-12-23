@@ -388,9 +388,11 @@ static void check_port_json(const char *json_num, uint16_t host_port, bool expec
 }
 
 static void test_settings_persistence(void) {
-    char settings_tmp[128];
-    char settings_lock[160];
-    snprintf(settings_tmp, sizeof(settings_tmp), "/tmp/tr_test_settings_%ld.json", (long)getpid());
+    char settings_dir[128];
+    char settings_tmp[160];
+    char settings_lock[192];
+    snprintf(settings_dir, sizeof(settings_dir), "/tmp/tr_test_settings_%ld", (long)getpid());
+    snprintf(settings_tmp, sizeof(settings_tmp), "%s/settings.json", settings_dir);
     snprintf(settings_lock, sizeof(settings_lock), "%s.lock", settings_tmp);
     setenv("TAILREMOTE_SETTINGS_PATH", settings_tmp, 1);
 
@@ -414,7 +416,31 @@ static void test_settings_persistence(void) {
     check_port_json("17581", 7442, false, 0);
     check_port_json("7442", 7442, false, 0);
 
+    tr_direct_settings_t unset_cfg;
+    tr_settings_load_direct(&unset_cfg);
+    CHECK(!unset_cfg.has_enabled);
+    CHECK(!unset_cfg.enabled);
+    CHECK(tr_settings_resolve_direct_enabled(&unset_cfg, false) == true);
+    CHECK(tr_settings_resolve_direct_enabled(&unset_cfg, true) == false);
+
+    CHECK(tr_settings_save_share_tab_is_direct(true));
+    tr_settings_load_direct(&unset_cfg);
+    CHECK(!unset_cfg.has_enabled);
+    CHECK(tr_settings_resolve_direct_enabled(&unset_cfg, false) == true);
+    CHECK(tr_settings_resolve_direct_enabled(&unset_cfg, true) == false);
+
     tr_direct_settings_t ds;
+    memset(&ds, 0, sizeof(ds));
+    ds.enabled = false;
+    ds.port = 7444;
+    CHECK(tr_settings_save_direct(&ds));
+    tr_direct_settings_t disabled_cfg;
+    tr_settings_load_direct(&disabled_cfg);
+    CHECK(disabled_cfg.has_enabled);
+    CHECK(!disabled_cfg.enabled);
+    CHECK(tr_settings_resolve_direct_enabled(&disabled_cfg, false) == false);
+    CHECK(tr_settings_resolve_direct_enabled(&disabled_cfg, true) == false);
+
     memset(&ds, 0, sizeof(ds));
     ds.enabled = true;
     ds.port = 8444;
@@ -422,9 +448,21 @@ static void test_settings_persistence(void) {
     CHECK(tr_settings_save_direct(&ds));
 
     struct stat sb;
+    CHECK(stat(settings_dir, &sb) == 0);
+    CHECK((sb.st_mode & 0777) == 0700);
     CHECK(stat(settings_tmp, &sb) == 0);
     CHECK((sb.st_mode & 0777) == 0600);
     CHECK(stat(settings_lock, &sb) == 0);
+    CHECK((sb.st_mode & 0777) == 0600);
+
+    CHECK(chmod(settings_dir, 0755) == 0);
+    CHECK(chmod(settings_tmp, 0644) == 0);
+    tr_direct_settings_t repaired;
+    tr_settings_load_direct(&repaired);
+    CHECK(repaired.enabled == true && repaired.port == 8444);
+    CHECK(stat(settings_dir, &sb) == 0);
+    CHECK((sb.st_mode & 0777) == 0700);
+    CHECK(stat(settings_tmp, &sb) == 0);
     CHECK((sb.st_mode & 0777) == 0600);
 
     CHECK(tr_settings_save_share_tab_is_direct(true));
@@ -449,6 +487,7 @@ static void test_settings_persistence(void) {
 
     unlink(settings_tmp);
     unlink(settings_lock);
+    rmdir(settings_dir);
     unsetenv("TAILREMOTE_SETTINGS_PATH");
 }
 

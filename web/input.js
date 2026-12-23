@@ -1,26 +1,18 @@
 import { setReliableChannelCloseHandler } from './input-sender.js';
+import { canSwapCtrlCmd, isClipboardShortcut, isMetaCode, modifierBits, swapCodes, swapModBits } from './input-soft-keyboard.js';
 import { installTouchInput } from './input-touch.js';
 import { extractClipboardData } from './transfer-clipboard.js';
 
 export { inputSender } from './input-sender.js';
+export { canSwapCtrlCmd };
 
-const modifierBits = {
-  ShiftLeft: 1,
-  ShiftRight: 1,
-  ControlLeft: 2,
-  ControlRight: 2,
-  AltLeft: 4,
-  AltRight: 4,
-  MetaLeft: 8,
-  MetaRight: 8,
-};
 const buttonBits = [1, 4, 2, 8, 16];
-const isMetaCode = (code) => code === 'MetaLeft' || code === 'MetaRight';
 const clamp = (n) => Math.max(0, Math.min(1, n));
 
-export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, onBeforePaste, onRemoteClipboardAction }) {
+export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, getSwapCtrlCmd, onBeforePaste, onRemoteClipboardAction, pasteTimeoutMs = 10000 }) {
   const rawTransmit = send;
   let wireButtons = 0;
+  let flushPendingTapRef = null;
   function transmit(event) {
     const ok = rawTransmit(event);
     if (event?.type === 'pointer') {
@@ -37,6 +29,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   let pendingInput = null;
   let inputGeneration = 0;
   let queuedMove = null;
+  const queuedTaps = [];
   function enqueue(command) {
     if (!pendingInput) {
       const result = command();
@@ -51,7 +44,21 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     const tail = pendingInput;
     tail.finally(() => { if (pendingInput === tail) pendingInput = null; });
   }
+  function commitTap(tap, emitTap) {
+    if (!tap) return;
+    if (!pendingInput) {
+      emitTap(tap, false);
+      return;
+    }
+    queuedTaps.push({ tap, emitTap });
+    enqueue(() => {
+      const idx = queuedTaps.findIndex((entry) => entry.tap === tap);
+      if (idx >= 0) queuedTaps.splice(idx, 1);
+      emitTap(tap, true);
+    });
+  }
   send = (event) => {
+    if (event?.type === 'key' || event?.type === 'text') flushPendingTapRef?.();
     if (pendingInput && event.type === 'pointer' && event.action === 'move') {
       if (
         queuedMove &&
@@ -72,27 +79,62 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     queuedMove = null;
     enqueue(() => transmit(event));
   };
+  const activePasteControllers = new Set();
   function paste(command, payloadPromise, onCancel) {
+    flushPendingTapRef?.();
     const generation = inputGeneration;
     const prev = pendingInput;
+    const controller = new AbortController();
+    activePasteControllers.add(controller);
     const ready = (async () => {
       if (prev) await prev;
       const payload = payloadPromise ? await payloadPromise : undefined;
-      if (generation !== inputGeneration) return { cancelled: true };
+      if (generation !== inputGeneration || controller.signal.aborted) return { cancelled: true };
       return payload;
     })();
+    let resetTimer = null;
     let syncPromise;
     try {
-      syncPromise = Promise.resolve(onBeforePaste(ready)).catch(() => false);
+      syncPromise = Promise.resolve(
+        onBeforePaste(ready, { signal: controller.signal, keepAlive: () => resetTimer?.() }),
+      ).catch(() => false);
     } catch {
       syncPromise = Promise.resolve(false);
     }
     enqueue(async () => {
-      await ready;
-      let proceed;
-      try { proceed = await syncPromise; } catch { proceed = false; }
-      if (generation === inputGeneration && proceed !== false) command();
-      else if (generation === inputGeneration) onCancel?.();
+      let timer = null;
+      let onAbort = null;
+      try {
+        await ready;
+        let proceed;
+        if (controller.signal.aborted) {
+          proceed = false;
+        } else {
+          const raceAbort = new Promise((resolve) => {
+            onAbort = () => resolve(false);
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+            const armTimer = () => {
+              if (timer) clearTimeout(timer);
+              if (pasteTimeoutMs > 0 && !controller.signal.aborted) {
+                timer = setTimeout(() => {
+                  controller.abort('timeout');
+                  resolve(false);
+                }, pasteTimeoutMs);
+              }
+            };
+            resetTimer = armTimer;
+            armTimer();
+          });
+          proceed = await Promise.race([syncPromise.catch(() => false), raceAbort]);
+        }
+        if (generation === inputGeneration && !controller.signal.aborted && proceed !== false) command();
+        else if (generation === inputGeneration) onCancel?.();
+      } finally {
+        resetTimer = null;
+        if (timer) clearTimeout(timer);
+        if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+        activePasteControllers.delete(controller);
+      }
     });
   }
   const isAppleClient =
@@ -147,10 +189,16 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   const held = new Set();
   const wireHeld = new Set();
   const resolvedCodes = new Map();
+  const physicalToWire = new Map();
   const metaChordKeys = new Set();
   const pendingModReleases = new Map();
   const { latched } = state;
+  const swapEnabled = () => Boolean(getSwapCtrlCmd?.() && canSwapCtrlCmd(getHost?.()?.platform, touchViewer));
+  const mapWireCode = (code) => (swapEnabled() ? (swapCodes[code] || code) : code);
   const hasPhysicalMeta = () => held.has('MetaLeft') || held.has('MetaRight');
+  const hasPhysicalControl = () =>
+    held.has('ControlLeft') || held.has('ControlRight') ||
+    latched.has('ControlLeft') || latched.has('ControlRight');
   function flushMetaChordKeys(mods) {
     if (!metaChordKeys.size) return;
     const codes = [...metaChordKeys];
@@ -190,17 +238,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     wireHeld.add(code);
     return true;
   }
-  function modifiers(event) {
-    let flags =
-      (event?.shiftKey ? 1 : 0) |
-      (event?.ctrlKey ? 2 : 0) |
-      (event?.altKey ? 4 : 0) |
-      (event?.metaKey ? 8 : 0) |
-      (event?.getModifierState?.('CapsLock') ? 16 : 0);
-    for (const code of latched) flags |= modifierBits[code];
-    return flags;
-  }
-  function eventModifiers(event) {
+  function rawEventModifiers(event) {
     return (
       (event?.shiftKey ? 1 : 0) |
       (event?.ctrlKey ? 2 : 0) |
@@ -209,7 +247,18 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       (event?.getModifierState?.('CapsLock') ? 16 : 0)
     );
   }
+  function modifiers(event) {
+    let flags = rawEventModifiers(event);
+    if (swapEnabled()) flags = swapModBits(flags);
+    for (const code of latched) flags |= modifierBits[code];
+    return flags;
+  }
+  function eventModifiers(event) {
+    const flags = rawEventModifiers(event);
+    return swapEnabled() ? swapModBits(flags) : flags;
+  }
   function key(action, code, flags = 0, repeat = false) {
+    flushPendingTapRef?.();
     queuedMove = null;
     enqueue(() => emitKey(action, code, flags, repeat));
   }
@@ -267,7 +316,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       y = (clientY - frame.top) / Math.max(1, frame.height - 1);
     return { x: clamp(x), y: clamp(y) };
   }
-  function pointer(action, button, flags = 0, detail = 0) {
+  function pointer(action, button, flags = 0, detail = 0, direct = false) {
     if (action === 'down') {
       const now = performance.now();
       const frame = zoom.frame;
@@ -294,12 +343,23 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       clickCount: detail || lastClick.count || 1,
       modifiers: flags,
     };
-    send(event);
+    if (direct) transmit(event);
+    else send(event);
     renderCursor();
   }
 
-  // Mouse events supply the OS multi-click count. Keep a drag active across the video edges.
+  function reconcileButtons(event) {
+    if (!state.buttons || typeof event.buttons !== 'number' || isTouchGestureActive()) return;
+    const stale = state.buttons & ~event.buttons;
+    if (!stale) return;
+    const mods = modifiers(event);
+    for (let button = 0; button < buttonBits.length; button++) {
+      if (stale & buttonBits[button]) pointer('up', button, mods);
+    }
+  }
+
   stage.addEventListener('mousedown', (event) => {
+    reconcileButtons(event);
     if (event.button === 3 || event.button === 4) event.preventDefault();
     const p = pointAt(event.clientX, event.clientY);
     if (!p || !buttonBits[event.button]) return;
@@ -310,6 +370,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   });
   window.addEventListener('mousemove', (event) => {
     updateHudAvoidance(event.clientX, event.clientY);
+    reconcileButtons(event);
     if (!state.buttons && !stage.contains(event.target)) return;
     const p = pointAt(event.clientX, event.clientY, Boolean(state.buttons));
     if (!p) return;
@@ -376,7 +437,12 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       if (!p) return;
       event.preventDefault();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
-      if (event.ctrlKey) {
+      const isPinchWheel =
+        event.ctrlKey &&
+        !event.deltaMode &&
+        !hasPhysicalControl() &&
+        !(event.altKey && held.has('AltRight'));
+      if (isPinchWheel) {
         const rawExp = (-event.deltaY * unit) / 100;
         const exp = Number.isFinite(rawExp) ? Math.max(-4, Math.min(4, rawExp)) : 0;
         changePinch(p, Math.expm1(exp));
@@ -384,6 +450,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
         pinchTimer = setTimeout(endPinch, 120);
         return;
       }
+      if (pinch) endPinch();
       send({
         type: 'wheel',
         ...p,
@@ -431,7 +498,11 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       if (!code) return;
       if (prev && prev !== code) {
         resolvedCodes.delete(raw);
-        if (held.delete(prev)) key('up', prev, eventModifiers(event), false);
+        if (held.delete(prev)) {
+          const prevWire = physicalToWire.get(prev) || prev;
+          physicalToWire.delete(prev);
+          key('up', prevWire, eventModifiers(event), false);
+        }
       }
       if (code !== raw && !(event.repeat && prev)) {
         resolvedCodes.set(raw, { code, keyCode: event.keyCode || 0, location: event.location || 0 });
@@ -446,23 +517,24 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       }
       if (!code) return;
     }
+    const rawMods = rawEventModifiers(event);
+    const mods = swapEnabled() ? swapModBits(rawMods) : rawMods;
     if (down && getHost?.()?.platform === 'windows' &&
-        event.ctrlKey && event.altKey && !event.metaKey &&
+        (mods & 2) && (mods & 4) && !(mods & 8) &&
         (code === 'End' || code === 'Delete')) {
       event.preventDefault();
       if (!event.repeat) sendSas();
       return;
     }
     const isMod = Boolean(modifierBits[code]);
-    const mods = eventModifiers(event);
     if (down && isAppleClient) {
       if (!isMod && !event.repeat && metaChordKeys.size) flushMetaChordKeys(mods);
       if (!isMod && !held.has(code) && (event.metaKey || hasPhysicalMeta())) {
         metaChordKeys.add(code);
       }
     }
-    if (down && !event.repeat && onBeforePaste && code === 'KeyV' &&
-        ((event.metaKey && !event.shiftKey) || event.ctrlKey) && !event.altKey) {
+    const clipAction = down && !event.repeat ? isClipboardShortcut(code, rawMods) : null;
+    if (clipAction === 'paste' && onBeforePaste) {
       const isNativePaste = isMacClient
         ? (event.metaKey && !event.ctrlKey && !event.shiftKey)
         : (event.ctrlKey && !event.metaKey);
@@ -473,7 +545,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
         paste(
           () => emitKey('down', 'KeyV', mods, false),
           undefined,
-          () => { held.delete('KeyV'); },
+          () => { held.delete('KeyV'); metaChordKeys.delete('KeyV'); },
         );
         return;
       }
@@ -496,20 +568,23 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       paste(
         () => emitKey('down', 'KeyV', mods, false),
         payloadPromise,
-        () => { held.delete('KeyV'); },
+        () => { held.delete('KeyV'); metaChordKeys.delete('KeyV'); },
       );
       return;
     }
-    if (down && !event.repeat && onRemoteClipboardAction &&
-        (code === 'KeyC' || code === 'KeyX') &&
-        ((event.metaKey && !event.shiftKey) || event.ctrlKey) && !event.altKey) {
+    if (clipAction === 'copy' && onRemoteClipboardAction) {
       enqueue(() => onRemoteClipboardAction());
     }
     event.preventDefault();
+    let wireCode;
     if (down) {
       held.add(code);
+      wireCode = mapWireCode(code);
+      if (wireCode !== code) physicalToWire.set(code, wireCode);
     } else {
       held.delete(code);
+      wireCode = physicalToWire.get(code) || code;
+      physicalToWire.delete(code);
       if (metaChordKeys.size) {
         if (isMetaCode(code)) {
           if (!hasPhysicalMeta()) flushMetaChordKeys(mods);
@@ -519,18 +594,18 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       }
       if (latched.delete(code)) onModifiersChange?.();
     }
-    key(down ? 'down' : 'up', code, mods, event.repeat);
+    key(down ? 'down' : 'up', wireCode, mods, event.repeat);
   }
+  const connectionEl = document.getElementById?.('connection') || null;
+  const panelEl = document.getElementById?.('panel') || null;
   const isUnclaimedFocus = (node) =>
     !node || node === window || node === document ||
     node === document.body || node === document.documentElement;
   function fallbackHardwareKey(event) {
     if (event.defaultPrevented || !hasResolvedKey(event)) return;
     if (!isUnclaimedFocus(document.activeElement) || !isUnclaimedFocus(event.target)) return;
-    const conn = document.getElementById?.('connection');
-    if (conn && !conn.hidden) return;
-    const panel = document.getElementById?.('panel');
-    if (panel?.open) return;
+    if (connectionEl && !connectionEl.hidden) return;
+    if (panelEl?.open) return;
     if (event.type === 'keydown') stage.focus?.({ preventScroll: true });
     hardwareKey(event);
   }
@@ -549,7 +624,8 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     renderCursor,
     updateHudAvoidance,
     clearHudAvoidance,
-    moveTrackpad,
+    moveMouse,
+    flushPendingTap,
     cancelGesture,
     cancelSoftKeyboard,
     isTouchGestureActive,
@@ -567,6 +643,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     modifiers,
     pointAt,
     pointer,
+    commitTap,
     send,
     transmit,
     emitKey,
@@ -579,15 +656,21 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     onBeforePaste,
     onRemoteClipboardAction,
   });
+  flushPendingTapRef = flushPendingTap;
 
   function releaseAll(emitWire = true) {
     cancelPending?.();
     rawTransmit.cancelPending?.();
     cancelSoftKeyboard();
     inputGeneration++;
+    for (const ctrl of activePasteControllers) {
+      try { ctrl.abort('release'); } catch {}
+    }
+    activePasteControllers.clear();
     clearPendingPaste();
     pendingInput = null;
     queuedMove = null;
+    queuedTaps.length = 0;
     endPinch();
     const hadLatched = latched.size > 0;
     if (emitWire) {
@@ -596,6 +679,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     held.clear();
     wireHeld.clear();
     resolvedCodes.clear();
+    physicalToWire.clear();
     metaChordKeys.clear();
     latched.clear();
     pendingModReleases.clear();
@@ -618,7 +702,10 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   window.addEventListener('blur', () => releaseAll());
   stage.addEventListener('blur', () => {
     if (capturingPaste) return;
+    flushPendingTap();
+    const surviving = queuedTaps.splice(0);
     releaseAll();
+    for (const { tap, emitTap } of surviving) emitTap(tap, true);
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) releaseAll();
@@ -667,7 +754,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     },
     showCursor() {
       if (zoom.frame) {
-        moveTrackpad(0, 0);
+        moveMouse(0, 0);
         pointer('move', 0, modifiers());
       } else {
         renderCursor();
@@ -676,17 +763,18 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     syncCursor() {
       renderCursor();
     },
+    flushPendingTap,
     mouseButtonDown(button) {
       if (!zoom.frame || !buttonBits[button]) return;
-      moveTrackpad(0, 0);
+      moveMouse(0, 0);
       if (!(state.buttons & buttonBits[button])) pointer('down', button, modifiers());
     },
     mouseButtonUp(button) {
       if (state.buttons & buttonBits[button]) pointer('up', button, modifiers());
     },
-    dragTrackpad(dx, dy) {
+    dragMouse(dx, dy) {
       if (!zoom.frame) return;
-      moveTrackpad(dx, dy);
+      moveMouse(dx, dy);
       pointer('move', 0, modifiers());
     },
     scroll(dx, dy) {

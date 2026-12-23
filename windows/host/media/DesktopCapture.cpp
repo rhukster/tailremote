@@ -22,8 +22,16 @@ const char* querySystemCursorShape() {
         {LoadCursorW(nullptr, IDC_NO),          "not-allowed"},
         {LoadCursorW(nullptr, IDC_ARROW),       "default"},
     };
+    static const bool kInteractiveSession = []() {
+        DWORD sid = 0;
+        return ProcessIdToSessionId(GetCurrentProcessId(), &sid) != FALSE && sid != 0;
+    }();
     CURSORINFO ci{sizeof(ci)};
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor)
+    if (!GetCursorInfo(&ci))
+        return "default";
+    if (isSystemCursorHidden(true, ci.flags, kInteractiveSession, GetSystemMetrics(SM_MOUSEPRESENT) != 0))
+        return "none";
+    if (!ci.hCursor)
         return "default";
     for (const auto& e : kCursors) {
         if (ci.hCursor == e.handle) return e.css;
@@ -77,6 +85,9 @@ void Desktop::resetCachedCaptureState() {
     duplication_.Reset();
     received_ = false;
     lastFrame_.Reset();
+    cachedSrcSrv_.Reset();
+    cachedSrcTex_.Reset();
+    cachedSrcFormat_ = DXGI_FORMAT_UNKNOWN;
     cursorEmbedded_ = false;
     lastShowCursor_ = false;
 }

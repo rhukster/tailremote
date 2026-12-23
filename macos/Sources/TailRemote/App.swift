@@ -42,11 +42,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var openMenu: NSMenu?
     var mainWindow: MainWindowController?
     private var recent: [String: String] {
-        get { UserDefaults.standard.dictionary(forKey: "RecentDesktopNames") as? [String: String] ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: "RecentDesktopNames") }
+        get {
+            if let existing = UserDefaults.standard.dictionary(forKey: "RecentDesktopHostNames") as? [String: String] {
+                return existing
+            }
+            if let legacy = UserDefaults.standard.dictionary(forKey: "RecentDesktopNames") as? [String: String] {
+                let migrated = Dictionary(uniqueKeysWithValues: legacy.keys.map { ($0, "") })
+                UserDefaults.standard.set(migrated, forKey: "RecentDesktopHostNames")
+                return migrated
+            }
+            return [:]
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "RecentDesktopHostNames") }
+    }
+
+    static func makeMainMenu(target: AnyObject? = nil) -> NSMenu {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        let quitItem = NSMenuItem(
+            title: AppLanguage.t("menu.quit"),
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = .command
+        quitItem.target = target ?? NSApplication.shared
+        appMenu.addItem(quitItem)
+        appMenuItem.submenu = appMenu
+        return mainMenu
+    }
+
+    static func installMainMenu(on app: NSApplication, target: AnyObject? = nil) {
+        app.mainMenu = makeMainMenu(target: target ?? app)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.installMainMenu(on: NSApp)
         #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
         let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
         #else
@@ -73,18 +105,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } catch {
                 NSLog("TailRemote login item: %@", error.localizedDescription)
             }
+            PlatformStatusCache.shared.invalidate()
         }
 
         let resources = Bundle.main.resourceURL!.appendingPathComponent("Web")
+        let transfer = host.transfer
         server = HostHTTPServer(
             webRoot: resources,
             port: uiTestMode ? 0 : TSAccess.localPort,
             handler: { [host] request in
                 await host.handle(request)
             },
-            createUpload: { [host] filename, destination, relativePath, transferId, isDirectory, destinationPath in
-                try await MainActor.run {
-                    try host.transfer.createUploadFileWithLease(
+            createUpload: { filename, destination, relativePath, transferId, isDirectory, destinationPath in
+                try await HTTPFileIO.run {
+                    try transfer.createUploadFileWithLease(
                         filename: filename,
                         destination: destination,
                         relativePath: relativePath,
@@ -99,7 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let entry = host.transfer.download(for: token) else { return nil }
                     return (entry.url, entry.name)
                 }
-            }
+            },
+            localKeyURL: uiTestMode ? nil : LocalKeyStore.defaultURL
         )
         host.onDirectConfigChanged = { [server] config, done in
             guard let server else { done(nil); return }
@@ -129,7 +164,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     fputs("[ui-test] server failed\n", stderr)
                     exit(1)
                 }
-                UITestHarness.run(delegate: self, args: CommandLine.arguments)
+                RunLoop.main.perform(inModes: [.default]) {
+                    MainActor.assumeIsolated {
+                        UITestHarness.run(delegate: self, args: CommandLine.arguments)
+                    }
+                }
             }
             return
         }
@@ -195,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let hadInitialSnapshot = self.lastNetworkPathStatus != nil
                     self.lastNetworkPathStatus = status
                     if hadInitialSnapshot && status == .satisfied {
-                        self.tailnetRecovery.handleNetworkSatisfied(isConnected: self.host.access != nil)
+                        self.tailnetRecovery.handleNetworkSatisfied(isConnected: self.isTailnetOnline)
                     }
                 }
             }
@@ -205,6 +244,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
+        let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
+        #else
+        let uiTestMode = false
+        #endif
+        if !uiTestMode, let server {
+            LocalKeyStore.remove(at: LocalKeyStore.defaultURL, matching: server.localKey)
+        }
         tailnetRecovery.stop()
         menuDiscoveryGen &+= 1
         pathMonitor?.cancel()
@@ -228,19 +275,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         await tailnetRecovery.performSync()
     }
 
+    private var isTailnetOnline: Bool { host.access?.online == true }
+
     private func executeTailnetSync(logErrors: Bool) async -> Bool {
-        let wasConnected = host.access != nil
+        let wasConnected = isTailnetOnline
         do {
             let access = try await TSAccess.connectWithGrace(wasConnected: wasConnected)
-            guard !Task.isCancelled else { return host.access != nil }
+            guard !Task.isCancelled else { return isTailnetOnline }
             await server.setRemoteURL(access.url)
             host.access = access
-            host.networkError = nil
+            host.networkError = access.online ? nil : TSAccess.AccessError.reconnecting.errorDescription
         } catch is CancellationError {
-            return host.access != nil
+            return isTailnetOnline
         } catch {
-            guard !Task.isCancelled else { return host.access != nil }
-            await server.setRemoteURL(nil)
+            guard !Task.isCancelled else { return isTailnetOnline }
+            if TSAccess.preservesRemoteOriginOnError(error) {
+                await server.markRemoteUnavailable()
+            } else {
+                await server.setRemoteURL(nil)
+            }
             host.access = nil
             host.networkError = error.localizedDescription
             if logErrors {
@@ -248,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         mainWindow?.model.refreshLocal()
-        return host.access != nil
+        return isTailnetOnline
     }
 
     private static let peerItemTag = 100
@@ -335,15 +388,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func checkForUpdates() {
+        showMainWindow(refreshPeers: false)
         switch updater.state {
         case .available(let release):
-            updater.install(release: release)
+            updater.presentAvailableUpdate(release)
         case .idle, .error:
             updater.checkForUpdates(manual: true)
         case .checking, .downloading, .verifying, .installing:
             break
         }
-        showMainWindow(refreshPeers: false)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -576,14 +629,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         presentError(CocoaError(.fileNoSuchFile))
                         return
                     }
-                    let peerName = self.peers.first { $0.id == id }?.name ?? fallbackTitle
+                    let matchedPeer = self.peers.first { $0.id == id }
+                    let peerName = matchedPeer?.name ?? fallbackTitle
                     self.openViewerURL(url, peerName: peerName) { [weak self] openResult in
                         guard let self else { return }
                         guard openResult.opened else {
                             self.openingPeerIDs.removeAll { $0 == id }
                             return
                         }
-                        self.recent[id] = peerName
+                        self.recent[id] = matchedPeer?.hostName ?? ""
                         self.hubModel?.setPeerViewing(id: id, viewing: true)
                         let cooldown: TimeInterval = openResult.focusedExisting ? 0.5 : 3.0
                         DispatchQueue.main.asyncAfter(deadline: .now() + cooldown) { [weak self] in

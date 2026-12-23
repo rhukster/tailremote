@@ -1,6 +1,7 @@
 #include "InstallerInternal.h"
 #include "Firewall.h"
 #include "I18n.h"
+#include "ProtectedFs.h"
 #include "SetupError.h"
 #include "SmallContainers.h"
 #include "WinFs.h"
@@ -23,13 +24,7 @@ std::wstring gPayloadDir;
 DWORD gSetupUiPid = 0;
 
 bool isElevated() {
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
-    TOKEN_ELEVATION elev{};
-    DWORD sz = sizeof(elev);
-    bool ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated != 0;
-    CloseHandle(tok);
-    return ok;
+    return tv::fs::isCurrentProcessElevated();
 }
 
 bool isServiceInstalled() {
@@ -274,24 +269,10 @@ static void stopRunningInstances() {
     Sleep(250);
 }
 
-static void enableProcessPrivilege(const wchar_t *privName) {
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
-    LUID luid{};
-    if (LookupPrivilegeValueW(nullptr, privName, &luid)) {
-        TOKEN_PRIVILEGES tp{};
-        tp.PrivilegeCount = 1;
-        tp.Privileges[0].Luid = luid;
-        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
-    }
-    CloseHandle(tok);
-}
-
 bool hardenInstallDirAcl(const std::wstring &targetDir, std::wstring &errOut, DWORD *winErrOut) {
     if (winErrOut) *winErrOut = 0;
-    enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
-    enableProcessPrivilege(SE_RESTORE_NAME);
+    fs::enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
+    fs::enableProcessPrivilege(SE_RESTORE_NAME);
 
     // Owner: BUILTIN\Administrators; Protected DACL (no inheritance, replaces all existing ACEs):
     //   SYSTEM: Full Control (OI)(CI)
@@ -660,15 +641,6 @@ bool performUninstall(std::wstring &errOut, uint32_t *codeOut) {
 
         // Elevated deferred cleanup: wait for the setup UI (or self) to exit, then delete
         // TailRemote.exe / legacy Uninstall.exe and remove targetDir only if empty.
-        auto psSingleQuote = [](const std::wstring &s) {
-            std::wstring out = L"'";
-            for (wchar_t c : s) {
-                if (c == L'\'') out += L"''";
-                else out.push_back(c);
-            }
-            out.push_back(L'\'');
-            return out;
-        };
         auto legacyUninstall = fs::join(targetDir, L"Uninstall.exe");
         MoveFileExW(hostExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         MoveFileExW(legacyUninstall.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
@@ -677,18 +649,15 @@ bool performUninstall(std::wstring &errOut, uint32_t *codeOut) {
         wchar_t sysDir[MAX_PATH]{};
         GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
         auto psExe = fs::join(fs::join(fs::join(sysDir, L"WindowsPowerShell"), L"v1.0"), L"powershell.exe");
-        std::wstring script =
-            L"Wait-Process -Id " + std::to_wstring(waitPid) + L" -ErrorAction SilentlyContinue; "
-            L"Start-Sleep -Milliseconds 300; "
-            L"Remove-Item -LiteralPath " + psSingleQuote(hostExe) + L"," + psSingleQuote(legacyUninstall) +
-            L" -Force -ErrorAction SilentlyContinue; "
-            L"try { [System.IO.Directory]::Delete(" + psSingleQuote(targetDir) + L", $false) } catch {}";
-        std::wstring cleanup = L"\"" + psExe + L"\" -NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + script + L"\"";
+        wchar_t *parentEnv = GetEnvironmentStringsW();
+        auto cleanup = buildDeferredUninstallCleanup(psExe, waitPid, hostExe, legacyUninstall, targetDir, parentEnv);
+        if (parentEnv) FreeEnvironmentStringsW(parentEnv);
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        if (CreateProcessW(psExe.c_str(), cleanup.data(), nullptr, nullptr, FALSE,
-                           DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (CreateProcessW(psExe.c_str(), cleanup.commandLine.data(), nullptr, nullptr, FALSE,
+                           DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                           cleanup.environmentBlock.data(), nullptr, &si, &pi)) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }

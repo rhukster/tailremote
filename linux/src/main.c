@@ -4,11 +4,12 @@
 #include "tr_json.h"
 #include "tr_omarchy.h"
 #include "panel/tr_panel.h"
+#include "tr_settings.h"
 #include "tr_tailscale.h"
+#include "util/tr_diag.h"
+#include "util/tr_hypr.h"
 
 #include <arpa/inet.h>
-#include <ctype.h>
-#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
@@ -118,11 +119,21 @@ static tr_jv_t *query_local_status(uint16_t port, status_query_err_t *err_out) {
         return NULL;
     }
 
-    char req[128];
-    int rlen = snprintf(req, sizeof(req),
+    char local_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    bool has_key = tr_settings_read_local_key(local_key, sizeof(local_key));
+    char req[256];
+    int rlen = 0;
+    if (has_key) {
+        rlen = snprintf(req, sizeof(req),
+                        "GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:%u\r\n"
+                        "%s: %s\r\nConnection: close\r\n\r\n",
+                        (unsigned)port, TR_LOCAL_KEY_HEADER, local_key);
+    } else {
+        rlen = snprintf(req, sizeof(req),
                         "GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
                         (unsigned)port);
-    if (rlen <= 0 || send(fd, req, (size_t)rlen, 0) != rlen) {
+    }
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req) || send(fd, req, (size_t)rlen, 0) != rlen) {
         int e = errno;
         close(fd);
         if (err_out) {
@@ -242,6 +253,10 @@ static bool probe_gbm_available(void) {
 }
 
 static void print_local_diagnostics(void) {
+    char sys_line[256];
+    tr_diag_format_system_line(sys_line, sizeof(sys_line));
+    printf("System:     %s\n", sys_line);
+
     const char *sess_type = getenv("XDG_SESSION_TYPE");
     const char *desktop = getenv("XDG_CURRENT_DESKTOP");
     const char *wl_dpy = getenv("WAYLAND_DISPLAY");
@@ -252,11 +267,8 @@ static void print_local_diagnostics(void) {
            (wl_dpy && wl_dpy[0]) ? wl_dpy : "unset",
            (hypr_sig && hypr_sig[0]) ? "yes" : "no");
 
-    const char *render_state = "none";
-    struct stat st;
-    if (stat("/dev/dri/renderD128", &st) == 0) {
-        render_state = (access("/dev/dri/renderD128", R_OK | W_OK) == 0) ? "rw" : "denied";
-    }
+    char render_nodes[192];
+    tr_diag_format_render_nodes(render_nodes, sizeof(render_nodes));
 
     tr_encoder_probe_t enc;
     tr_encoder_probe(&enc);
@@ -267,17 +279,18 @@ static void print_local_diagnostics(void) {
 
     const char *gbm_state = probe_gbm_available() ? "yes" : "no";
     if (enc.vendor[0]) {
-        printf("GPU/Enc:    renderD128=%s, encoder=%s (%s), codecs=%s, gbm=%s\n",
-               render_state, enc.backend, enc.vendor, codecs, gbm_state);
+        printf("GPU/Enc:    %s, encoder=%s (%s), codecs=%s, gbm=%s\n",
+               render_nodes, enc.backend, enc.vendor, codecs, gbm_state);
     } else {
-        printf("GPU/Enc:    renderD128=%s, encoder=%s, codecs=%s, gbm=%s\n",
-               render_state, enc.backend, codecs, gbm_state);
+        printf("GPU/Enc:    %s, encoder=%s, codecs=%s, gbm=%s\n",
+               render_nodes, enc.backend, codecs, gbm_state);
     }
 
     const char *pw_state = probe_pipewire_state();
     bool has_wl_clip = has_executable_in_path("wl-copy") && has_executable_in_path("wl-paste");
-    printf("Subsystems: pipewire=%s, wl-clipboard=%s\n",
-           pw_state, has_wl_clip ? "ok" : "missing");
+    const char *portal_state = tr_diag_probe_portal();
+    printf("Subsystems: pipewire=%s, portal=%s, wl-clipboard=%s\n",
+           pw_state, portal_state, has_wl_clip ? "ok" : "missing");
     printf("Logs:       journalctl --user -u tailremote-host.service -n 50 --no-pager\n");
 }
 
@@ -288,54 +301,6 @@ static void append_meta(char *buf, size_t cap, size_t *len, const char *part) {
         size_t added = (size_t)n;
         *len = (*len + added < cap) ? (*len + added) : (cap - 1);
     }
-}
-
-static bool str_contains_ci(const char *hay, const char *needle) {
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; ++p) {
-        size_t i = 0;
-        while (i < nlen && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            ++i;
-        }
-        if (i == nlen) return true;
-    }
-    return false;
-}
-
-static bool detect_hyprland(void) {
-    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    if (sig && sig[0] != '\0') return true;
-
-    const char *desktop = getenv("XDG_CURRENT_DESKTOP");
-    if (desktop && str_contains_ci(desktop, "hyprland")) return true;
-
-    char hypr_dir[PATH_MAX];
-    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
-    int n = (xdg_rt && xdg_rt[0] != '\0')
-                ? snprintf(hypr_dir, sizeof(hypr_dir), "%s/hypr", xdg_rt)
-                : snprintf(hypr_dir, sizeof(hypr_dir), "/run/user/%u/hypr", (unsigned)geteuid());
-    if (n <= 0 || (size_t)n >= sizeof(hypr_dir)) return false;
-
-    DIR *d = opendir(hypr_dir);
-    if (!d) return false;
-    bool found = false;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.' &&
-            (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) {
-            continue;
-        }
-        char sock[PATH_MAX];
-        int sn = snprintf(sock, sizeof(sock), "%s/%s/.socket.sock", hypr_dir, ent->d_name);
-        if (sn > 0 && (size_t)sn < sizeof(sock) && access(sock, F_OK) == 0) {
-            found = true;
-            break;
-        }
-    }
-    closedir(d);
-    return found;
 }
 
 static const char *detect_platform_tag(const tr_jv_t *status_root) {
@@ -349,7 +314,7 @@ static const char *detect_platform_tag(const tr_jv_t *status_root) {
             return "linux/omarchy";
         }
     }
-    if (detect_hyprland()) {
+    if (tr_hypr_detect()) {
         return "linux/hyprland";
     }
     return "linux/wayland";
@@ -634,6 +599,8 @@ static int cmd_panel(int argc, char **argv) {
             cfg.theme_path = argv[++i];
         } else if (strcmp(argv[i], "--render-preview") == 0 && i + 1 < argc) {
             cfg.render_preview_path = argv[++i];
+        } else if (strcmp(argv[i], "--preview-update-sheet") == 0) {
+            cfg.preview_update_sheet = true;
         } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
             int s = atoi(argv[++i]);
             if (s < 1 || s > 4) {

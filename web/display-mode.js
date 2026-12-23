@@ -61,13 +61,33 @@ export function viewerScreenSize() {
   return { width, height };
 }
 
-export function viewerMatchTarget(platform, { hiDPI } = {}) {
+export function normalizeMacVirtualTarget({ width, height, hiDPI }) {
+  const limit = hiDPI ? 4096 : 8192;
+  if (!(width >= 1 && height >= 1 && width <= limit && height <= limit)) {
+    return { width, height, hiDPI };
+  }
+  const minWidth = 640;
+  const minHeight = 600;
+  if (width >= minWidth && height >= minHeight) {
+    return { width, height, hiDPI };
+  }
+  const scale = Math.max(minWidth / width, minHeight / height);
+  const scaledW = Math.max(minWidth, Math.round((width * scale) / 2) * 2);
+  const scaledH = Math.max(minHeight, Math.round((height * scale) / 2) * 2);
+  if (scaledW > limit || scaledH > limit) {
+    return { width, height, hiDPI };
+  }
+  return { width: scaledW, height: scaledH, hiDPI };
+}
+
+export function viewerMatchTarget(platform, { hiDPI, virtual = false } = {}) {
   const { width, height } = viewerScreenSize();
   const dpr = Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
   if (platform === 'windows') {
     return { width: Math.round(width * dpr), height: Math.round(height * dpr), hiDPI: false };
   }
-  return { width, height, hiDPI: hiDPI ?? dpr >= 1.5 };
+  const target = { width, height, hiDPI: hiDPI ?? dpr >= 1.5 };
+  return virtual ? normalizeMacVirtualTarget(target) : target;
 }
 
 export function resolveOfferMaxSize(touchViewer, display = null, dataSaver = false) {
@@ -81,12 +101,22 @@ export function resolveOfferMaxSize(touchViewer, display = null, dataSaver = fal
       ? { maxWidth: shortCap, maxHeight: longCap }
       : { maxWidth: longCap, maxHeight: shortCap };
   }
-  const dpr = (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1;
-  const rawW = Math.floor(Math.round((typeof screen !== 'undefined' ? screen?.width || 0 : 0) * dpr) / 2) * 2;
-  const rawH = Math.floor(Math.round((typeof screen !== 'undefined' ? screen?.height || 0 : 0) * dpr) / 2) * 2;
+  const scr = typeof screen !== 'undefined' ? screen : null;
+  const win = typeof window !== 'undefined' ? window : null;
+  const dpr = win?.devicePixelRatio || 1;
+  const cssW = Math.max(scr?.width || 0, win?.innerWidth || 0);
+  const cssH = Math.max(scr?.height || 0, win?.innerHeight || 0);
+  const rawW = Math.floor(Math.round(cssW * dpr) / 2) * 2;
+  const rawH = Math.floor(Math.round(cssH * dpr) / 2) * 2;
   return Number.isFinite(rawW) && Number.isFinite(rawH) && rawW >= 320 && rawH >= 320
     ? { maxWidth: rawW, maxHeight: rawH }
     : null;
+}
+
+export function sameOfferMaxSize(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.maxWidth === b.maxWidth && a.maxHeight === b.maxHeight;
 }
 
 export function displayModeControls(content, id, onChange, initialHost) {
@@ -110,7 +140,8 @@ export function displayModeControls(content, id, onChange, initialHost) {
   let fallbackVirtual = false;
   const hostScale = () => (display && display.pixelWidth / display.width >= 1.5 ? '2' : '1');
   const matchScale = () => customScale ?? (window.devicePixelRatio >= 1.5 ? '2' : '1');
-  const target = (hiDPI = matchScale() === '2') => viewerMatchTarget('macos', { hiDPI });
+  const target = (hiDPI = matchScale() === '2', isVirtual = Boolean(display?.isVirtual)) =>
+    viewerMatchTarget('macos', { hiDPI, virtual: isVirtual });
   const supportsMode = (w, h, hiDPI) =>
     display.isVirtual ||
     !Array.isArray(display.modes) ||
@@ -191,7 +222,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
     try {
       if (action === 'virtual') {
         const route = hasVirtual ? '/api/displays/virtual/mode' : '/api/displays';
-        const next = await api(route, 'POST', target());
+        const next = await api(route, 'POST', target(matchScale() === '2', true));
         if (!active()) return;
         location.assign('/display/' + encodeURIComponent(next.id));
         return;

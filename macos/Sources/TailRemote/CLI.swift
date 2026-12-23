@@ -376,7 +376,7 @@ enum TailRemoteCLI {
             var cfg = SettingsStore.loadDirectNetwork()
             if let enabled = setEnabled { cfg.enabled = enabled }
             if let port = setPort {
-                guard (1024...65535).contains(port), port != Int(TSAccess.localPort), port != TSAccess.remotePort else {
+                guard DirectNetworkConfig.isValidPort(port) else {
                     return failC("Direct port must be between 1024 and 65535 (excluding 7443 and 17581).")
                 }
                 cfg.port = UInt16(port)
@@ -753,6 +753,9 @@ enum TailRemoteCLI {
         let methodStr = String(cString: method)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = methodStr
+        if let localKey = LocalKeyStore.read() {
+            req.setValue(localKey, forHTTPHeaderField: LocalKeyStore.headerName)
+        }
         if methodStr != "GET" && methodStr != "HEAD" {
             req.setValue("http://127.0.0.1:17581", forHTTPHeaderField: "Origin")
         }

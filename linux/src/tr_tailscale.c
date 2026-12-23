@@ -4,12 +4,15 @@
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 enum {
     TR_TS_CMD_TIMEOUT_MS = 5000,
@@ -86,10 +89,73 @@ static void strip_trailing_dot(char *s) {
     }
 }
 
-static int run_cmd_capture(const char *const argv[], char **out_buf, size_t *out_len, size_t max_bytes) {
+static bool check_trusted_parent_dirs(const char *path) {
+    char raw_dir[PATH_MAX];
+    snprintf(raw_dir, sizeof(raw_dir), "%s", path);
+    char *slash = strrchr(raw_dir, '/');
+    if (!slash) return false;
+    if (slash == raw_dir) {
+        raw_dir[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    char dir[PATH_MAX];
+    if (!realpath(raw_dir, dir)) return false;
+    for (;;) {
+        struct stat st;
+        if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022) != 0) {
+            return false;
+        }
+        if (dir[0] == '/' && dir[1] == '\0') break;
+        char *sep = strrchr(dir, '/');
+        if (!sep) return false;
+        if (sep == dir) {
+            dir[1] = '\0';
+        } else {
+            *sep = '\0';
+        }
+    }
+    return true;
+}
+
+static bool resolve_trusted_tailscale_bin(char *out, size_t cap) {
+    static const char *const kCandidates[] = {
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/bin/tailscale"
+    };
+    if (!out || cap == 0) return false;
+    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
+        const char *cand = kCandidates[i];
+        char resolved[PATH_MAX];
+        if (!realpath(cand, resolved)) continue;
+        struct stat st;
+        if (lstat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (st.st_uid != 0 || (st.st_mode & 0022) != 0 || (st.st_mode & 0111) == 0) continue;
+        if (access(resolved, X_OK) != 0) continue;
+        if (!check_trusted_parent_dirs(cand) || !check_trusted_parent_dirs(resolved)) continue;
+        int n = snprintf(out, cap, "%s", resolved);
+        if (n > 0 && (size_t)n < cap) return true;
+    }
+    return false;
+}
+
+bool tr_tailscale_is_installed(void) {
+    char ts_bin[PATH_MAX];
+    return resolve_trusted_tailscale_bin(ts_bin, sizeof(ts_bin));
+}
+
+#ifdef TR_TAILSCALE_TEST_HOOKS
+#define TR_TS_TESTABLE
+#else
+#define TR_TS_TESTABLE static
+#endif
+
+static int run_cmd_capture(const char *const argv[], bool merge_stderr,
+                           char **out_buf, size_t *out_len, size_t max_bytes) {
     int exit_code = -1;
     int rc = tr_proc_capture(argv, TR_TS_CMD_TIMEOUT_MS, max_bytes,
-                             true, out_buf, out_len, &exit_code);
+                             merge_stderr, out_buf, out_len, &exit_code);
     return (rc == 0) ? exit_code : -1;
 }
 
@@ -107,15 +173,19 @@ static void extract_ips(const tr_jv_t *ips_arr, char *ipv4, size_t v4_cap, char 
     }
 }
 
-int tr_tailscale_query(tr_ts_status_t *out, uint16_t https_port) {
+TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_t *out, uint16_t https_port) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    if (!ts_bin || !ts_bin[0]) {
+        snprintf(out->error, sizeof(out->error), "tailscale CLI not found");
+        return -1;
+    }
 
-    const char *argv[] = { "tailscale", "status", "--json", NULL };
+    const char *argv[] = { ts_bin, "status", "--json", NULL };
     char *raw = NULL;
     size_t raw_len = 0;
-    int rc = run_cmd_capture(argv, &raw, &raw_len, 2 * 1024 * 1024);
+    int rc = run_cmd_capture(argv, false, &raw, &raw_len, 2 * 1024 * 1024);
     if (rc != 0 || !raw || raw_len == 0) {
         snprintf(out->error, sizeof(out->error),
                  rc == 127 ? "tailscale CLI not found" : "tailscale is not running");
@@ -196,17 +266,32 @@ int tr_tailscale_query(tr_ts_status_t *out, uint16_t https_port) {
     return 0;
 }
 
-int tr_tailscale_serve_start(uint16_t local_port, uint16_t https_port, char *err_out, size_t err_cap) {
+int tr_tailscale_query(tr_ts_status_t *out, uint16_t https_port) {
+    if (!out) return -1;
+    char ts_bin[PATH_MAX];
+    return tr_tailscale_query_with_bin(
+        resolve_trusted_tailscale_bin(ts_bin, sizeof(ts_bin)) ? ts_bin : NULL,
+        out, https_port);
+}
+
+TR_TS_TESTABLE int tr_tailscale_serve_start_with_bin(const char *ts_bin, uint16_t local_port,
+                                                     uint16_t https_port, char *err_out, size_t err_cap) {
     if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    if (!ts_bin || !ts_bin[0]) {
+        if (err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "tailscale CLI not found");
+        }
+        return -1;
+    }
     char https_arg[32];
     char target_arg[64];
     snprintf(https_arg, sizeof(https_arg), "--https=%u", (unsigned)https_port);
     snprintf(target_arg, sizeof(target_arg), "http://127.0.0.1:%u", (unsigned)local_port);
 
-    const char *argv[] = { "tailscale", "serve", "--bg", https_arg, target_arg, NULL };
+    const char *argv[] = { ts_bin, "serve", "--bg", https_arg, target_arg, NULL };
     char *out = NULL;
     size_t out_len = 0;
-    int rc = run_cmd_capture(argv, &out, &out_len, 8192);
+    int rc = run_cmd_capture(argv, true, &out, &out_len, 8192);
     if (rc != 0) {
         if (err_out && err_cap > 0) {
             if (out && out_len > 0) {
@@ -225,13 +310,45 @@ int tr_tailscale_serve_start(uint16_t local_port, uint16_t https_port, char *err
     return 0;
 }
 
+int tr_tailscale_serve_start(uint16_t local_port, uint16_t https_port, char *err_out, size_t err_cap) {
+    char ts_bin[PATH_MAX];
+    return tr_tailscale_serve_start_with_bin(
+        resolve_trusted_tailscale_bin(ts_bin, sizeof(ts_bin)) ? ts_bin : NULL,
+        local_port, https_port, err_out, err_cap);
+}
+
 int tr_tailscale_serve_stop(uint16_t https_port) {
     if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
     char https_arg[32];
     snprintf(https_arg, sizeof(https_arg), "--https=%u", (unsigned)https_port);
-    const char *argv[] = { "tailscale", "serve", https_arg, "off", NULL };
-    int rc = run_cmd_capture(argv, NULL, NULL, 4096);
+    char ts_bin[PATH_MAX];
+    if (!resolve_trusted_tailscale_bin(ts_bin, sizeof(ts_bin))) {
+        return -1;
+    }
+    const char *argv[] = { ts_bin, "serve", https_arg, "off", NULL };
+    int rc = run_cmd_capture(argv, false, NULL, NULL, 4096);
     return rc == 0 ? 0 : -1;
+}
+
+bool tr_tailscale_serve_is_active(uint16_t https_port) {
+    if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    char ts_bin[PATH_MAX];
+    if (!resolve_trusted_tailscale_bin(ts_bin, sizeof(ts_bin))) {
+        return false;
+    }
+    const char *argv[] = { ts_bin, "serve", "status", "--json", NULL };
+    char *out = NULL;
+    size_t out_len = 0;
+    int rc = run_cmd_capture(argv, false, &out, &out_len, 65536);
+    if (rc != 0 || !out) {
+        free(out);
+        return false;
+    }
+    char port_key[24];
+    snprintf(port_key, sizeof(port_key), ":%u\"", (unsigned)https_port);
+    bool active = strstr(out, port_key) != NULL;
+    free(out);
+    return active;
 }
 
 bool tr_tailscale_peer_network_path(const tr_ts_status_t *st, const char *peer_ip,
@@ -277,4 +394,149 @@ size_t tr_tailscale_local_ipv4s(char out[][64], size_t max_out) {
     }
     freeifaddrs(ifaddr);
     return count;
+}
+
+static bool ts_is_alnum(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool ts_is_separator(unsigned char c) {
+    return c == ' ' || c == '.' || c == '@' || c == '_';
+}
+
+static char ts_to_lower(unsigned char c) {
+    return (char)((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+}
+
+static bool ts_ends_with(const char *s, size_t len, const char *suffix) {
+    size_t slen = strlen(suffix);
+    return len >= slen && memcmp(s + len - slen, suffix, slen) == 0;
+}
+
+/* Matches Tailscale util/dnsname/dnsname.go (SanitizeHostname / SanitizeLabel):
+ * https://github.com/tailscale/tailscale/blob/main/util/dnsname/dnsname.go */
+size_t tr_tailscale_sanitize_hostname(const char *hostname, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return 0;
+    out[0] = '\0';
+    if (!hostname || !hostname[0]) return 0;
+
+    size_t len = strlen(hostname);
+    if (ts_ends_with(hostname, len, ".local")) len -= 6;
+    if (ts_ends_with(hostname, len, ".localdomain")) len -= 12;
+    if (ts_ends_with(hostname, len, ".lan")) len -= 4;
+
+    size_t start = 0;
+    size_t end = len > 63 ? 63 : len;
+    while (start < end && !ts_is_alnum((unsigned char)hostname[start])) ++start;
+    while (start < end && !ts_is_alnum((unsigned char)hostname[end - 1])) --end;
+    if (start >= end) return 0;
+
+    size_t pos = 0;
+    for (size_t i = start; i < end && pos + 1 < out_cap; ++i) {
+        unsigned char c = (unsigned char)hostname[i];
+        bool boundary = (i == start) || (i == end - 1);
+        if (!boundary && ts_is_separator(c)) {
+            out[pos++] = '-';
+        } else if (ts_is_alnum(c) || c == '-') {
+            out[pos++] = ts_to_lower(c);
+        }
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static size_t extract_first_dns_label(const char *dns_name, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return 0;
+    out[0] = '\0';
+    if (!dns_name || !dns_name[0]) return 0;
+
+    size_t start = 0;
+    size_t end = strlen(dns_name);
+    while (start < end && (dns_name[start] == ' ' || dns_name[start] == '\t' ||
+                           dns_name[start] == '\r' || dns_name[start] == '\n')) {
+        ++start;
+    }
+    while (start < end && (dns_name[end - 1] == ' ' || dns_name[end - 1] == '\t' ||
+                           dns_name[end - 1] == '\r' || dns_name[end - 1] == '\n' ||
+                           dns_name[end - 1] == '.')) {
+        --end;
+    }
+    while (start < end && dns_name[start] == '.') {
+        ++start;
+    }
+    if (start >= end) return 0;
+
+    size_t label_end = start;
+    while (label_end < end && dns_name[label_end] != '.') {
+        ++label_end;
+    }
+
+    size_t pos = 0;
+    for (size_t i = start; i < label_end && pos + 1 < out_cap; ++i) {
+        out[pos++] = ts_to_lower((unsigned char)dns_name[i]);
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static bool is_usable_display_name(const char *name) {
+    if (!name || !name[0]) return false;
+    bool has_non_space = false;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7F) return false;
+        if (*p != 0x20) has_non_space = true;
+    }
+    return has_non_space;
+}
+
+static bool matches_sanitized_hostname(const char *dns_label, const char *sanitized) {
+    if (!dns_label || !dns_label[0] || !sanitized || !sanitized[0]) return false;
+    if (strcmp(dns_label, sanitized) == 0) return true;
+    size_t dlen = strlen(dns_label);
+    size_t slen = strlen(sanitized);
+    if (dlen <= slen + 1) return false;
+    if (memcmp(dns_label, sanitized, slen) != 0) return false;
+    if (dns_label[slen] != '-') return false;
+    for (size_t i = slen + 1; i < dlen; ++i) {
+        if (dns_label[i] < '0' || dns_label[i] > '9') return false;
+    }
+    return true;
+}
+
+size_t tr_tailscale_resolve_peer_name(const char *host_name, const char *dns_name,
+                                      const char *ts_host_name, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return 0;
+    out[0] = '\0';
+
+    char dns_label[256];
+    extract_first_dns_label(dns_name, dns_label, sizeof(dns_label));
+
+    const char *primary = is_usable_display_name(host_name) ? host_name : "";
+    const char *fallback_host = is_usable_display_name(ts_host_name) ? ts_host_name : "";
+    const char *candidate = primary[0] ? primary : fallback_host;
+
+    if (!dns_label[0]) {
+        const char *pick = candidate[0] ? candidate : (dns_name ? dns_name : "");
+        snprintf(out, out_cap, "%s", pick);
+        return strlen(out);
+    }
+
+    if (candidate[0]) {
+        char san[64];
+        tr_tailscale_sanitize_hostname(candidate, san, sizeof(san));
+        if (matches_sanitized_hostname(dns_label, san)) {
+            snprintf(out, out_cap, "%s", candidate);
+            return strlen(out);
+        }
+        if (fallback_host[0] && strcmp(fallback_host, candidate) != 0) {
+            tr_tailscale_sanitize_hostname(fallback_host, san, sizeof(san));
+            if (matches_sanitized_hostname(dns_label, san)) {
+                snprintf(out, out_cap, "%s", candidate);
+                return strlen(out);
+            }
+        }
+    }
+
+    snprintf(out, out_cap, "%s", dns_label);
+    return strlen(out);
 }

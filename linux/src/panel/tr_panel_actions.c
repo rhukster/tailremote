@@ -1,5 +1,6 @@
 #include "tr_panel_peer_actions.h"
 #include "host/tr_update.h"
+#include "util/tr_hypr.h"
 enum {
     TR_CLIP_OP_NONE = 0,
     TR_CLIP_OP_SHARE_URL = 1,
@@ -175,57 +176,9 @@ void tr_panel_cleanup_pending_clips(tr_wl_panel_t *p) {
     }
 }
 
-static bool str_contains_ci(const char *hay, const char *needle) {
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; ++p) {
-        size_t i = 0;
-        while (i < nlen && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            ++i;
-        }
-        if (i == nlen) return true;
-    }
-    return false;
-}
-
-static bool detect_hyprland(void) {
-    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    if (sig && sig[0] != '\0') return true;
-
-    const char *desktop = getenv("XDG_CURRENT_DESKTOP");
-    if (desktop && str_contains_ci(desktop, "hyprland")) return true;
-
-    char hypr_dir[PATH_MAX];
-    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
-    int n = (xdg_rt && xdg_rt[0] != '\0')
-                ? snprintf(hypr_dir, sizeof(hypr_dir), "%s/hypr", xdg_rt)
-                : snprintf(hypr_dir, sizeof(hypr_dir), "/run/user/%u/hypr", (unsigned)geteuid());
-    if (n <= 0 || (size_t)n >= sizeof(hypr_dir)) return false;
-
-    DIR *d = opendir(hypr_dir);
-    if (!d) return false;
-    bool found = false;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.' &&
-            (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) {
-            continue;
-        }
-        char sock[PATH_MAX];
-        int sn = snprintf(sock, sizeof(sock), "%s/%s/.socket.sock", hypr_dir, ent->d_name);
-        if (sn > 0 && (size_t)sn < sizeof(sock) && access(sock, F_OK) == 0) {
-            found = true;
-            break;
-        }
-    }
-    closedir(d);
-    return found;
-}
-
 static void action_ai_fix(tr_wl_panel_t *p) {
     const char *platform_label = p->theme.detected ? "Linux/Omarchy"
-                               : detect_hyprland() ? "Linux/Hyprland"
+                               : tr_hypr_detect()  ? "Linux/Hyprland"
                                                    : "Linux/Wayland";
     const char *ts_status = p->state.network_error[0] ? p->state.network_error
                           : p->state.url[0]           ? p->state.url
@@ -235,7 +188,7 @@ static void action_ai_fix(tr_wl_panel_t *p) {
              "Help me troubleshoot TailRemote on %s (host: %s). "
              "Status: Tailscale=%s; tailremote host=%s%s%s. "
              "Please help get Tailscale (tailscale up / serve), hardware video encoding "
-             "(NVENC / VA-API), and Hyprland screen capture working cleanly.",
+             "(NVENC / VA-API), and Wayland screen capture working cleanly.",
              platform_label,
              p->state.hostname[0] ? p->state.hostname : "linux-host",
              ts_status,
@@ -296,6 +249,10 @@ void tr_panel_action_copy_direct_url(tr_wl_panel_t *p) {
 }
 
 void tr_panel_relayout(tr_wl_panel_t *p) {
+    tr_panel_sync_size_limits(p);
+    p->state.shadow_pad = tr_panel_compute_shadow_pad(p->compositor_sized,
+                                                      p->state.server_decorations,
+                                                      p->is_hypr_session);
     tr_panel_compute_layout(p->width, p->height, &p->state, &p->layout);
     double max_sc = tr_panel_max_peers_scroll(&p->layout, p->state.peer_count);
     if (p->scroll_y > max_sc) p->scroll_y = max_sc;
@@ -318,6 +275,7 @@ static void action_toggle_direct(tr_wl_panel_t *p) {
     if (p->state.direct_enabled && p->state.direct_addr_count == 0) {
         p->state.direct_addr_count = tr_tailscale_local_ipv4s(p->state.direct_addrs, 8);
     }
+    tr_panel_invalidate_refresh(p);
     tr_panel_update_direct_url_and_qr(&p->state);
     tr_panel_relayout(p);
 }
@@ -369,6 +327,7 @@ void tr_panel_action_commit_port_edit(tr_wl_panel_t *p) {
     }
     p->state.port_editing = false;
     p->state.port_err = false;
+    tr_panel_invalidate_refresh(p);
     tr_panel_update_direct_url_and_qr(&p->state);
     tr_panel_show_toast(p, "Direct Network port updated", 1800);
 }
@@ -390,24 +349,115 @@ static void action_rotate_direct_token(tr_wl_panel_t *p) {
         tr_panel_show_toast(p, err[0] ? err : "Failed to rotate Direct Network token", 2000);
         return;
     }
+    tr_panel_invalidate_refresh(p);
     tr_panel_update_direct_url_and_qr(&p->state);
     tr_panel_show_toast(p, "Direct Network token rotated", 1600);
 }
 
-static void action_toggle_launch_at_login(tr_wl_panel_t *p) {
-    bool next = !p->state.launch_at_login;
-    if (tr_panel_autostart_set_enabled(next)) {
-        p->state.launch_at_login = next;
+typedef struct {
+    tr_wl_panel_t *panel;
+    bool enable;
+} tr_autostart_job_t;
+
+static void *autostart_toggle_worker(void *arg) {
+    tr_autostart_job_t *job = (tr_autostart_job_t *)arg;
+    tr_wl_panel_t *p = job->panel;
+    bool ok = tr_panel_autostart_set_enabled(job->enable);
+
+    if (p->autostart_mu_init) {
+        pthread_mutex_lock(&p->autostart_mu);
+        p->autostart_ok = ok;
+        p->autostart_done = true;
+        pthread_mutex_unlock(&p->autostart_mu);
+    }
+    if (p->wake_evfd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(p->wake_evfd, &one, sizeof(one));
+        (void)wr;
+    }
+    free(job);
+    return NULL;
+}
+
+void tr_panel_poll_autostart_result(tr_wl_panel_t *p) {
+    if (!p || !p->autostart_thread_active || !p->autostart_mu_init) return;
+    bool done = false;
+    bool target = false;
+    bool ok = false;
+    pthread_mutex_lock(&p->autostart_mu);
+    if (p->autostart_done) {
+        done = true;
+        target = p->autostart_target;
+        ok = p->autostart_ok;
+        p->autostart_done = false;
+    }
+    pthread_mutex_unlock(&p->autostart_mu);
+    if (!done) return;
+
+    pthread_join(p->autostart_thread, NULL);
+    p->autostart_thread_active = false;
+    if (ok) {
+        p->state.launch_at_login = target;
+        tr_panel_invalidate_refresh(p);
         p->dirty = true;
     } else {
+        p->state.launch_at_login = !target;
         tr_panel_show_toast(p, "Could not update autostart entry", 2000);
+        p->dirty = true;
     }
+}
+
+void tr_panel_cleanup_autostart(tr_wl_panel_t *p) {
+    if (!p) return;
+    if (p->autostart_thread_active) {
+        pthread_join(p->autostart_thread, NULL);
+        p->autostart_thread_active = false;
+    }
+    if (p->autostart_mu_init) {
+        pthread_mutex_destroy(&p->autostart_mu);
+        p->autostart_mu_init = false;
+    }
+}
+
+static void action_toggle_launch_at_login(tr_wl_panel_t *p) {
+    bool next = !p->state.launch_at_login;
+    if (p->cfg.fuzz_steps > 0) {
+        p->state.launch_at_login = next;
+        p->dirty = true;
+        return;
+    }
+    if (p->autostart_thread_active || !p->autostart_mu_init) return;
+
+    tr_autostart_job_t *job = (tr_autostart_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        tr_panel_show_toast(p, "Could not update autostart entry", 2000);
+        return;
+    }
+    job->panel = p;
+    job->enable = next;
+
+    pthread_mutex_lock(&p->autostart_mu);
+    p->autostart_done = false;
+    p->autostart_target = next;
+    p->autostart_ok = false;
+    pthread_mutex_unlock(&p->autostart_mu);
+
+    if (pthread_create(&p->autostart_thread, NULL, autostart_toggle_worker, job) != 0) {
+        free(job);
+        tr_panel_show_toast(p, "Could not update autostart entry", 2000);
+        return;
+    }
+    p->autostart_thread_active = true;
+    p->state.launch_at_login = next;
+    tr_panel_invalidate_refresh(p);
+    p->dirty = true;
 }
 
 typedef struct {
     tr_wl_panel_t *panel;
     char latest[64];
     char pkg_url[320];
+    char sha256[65];
 } tr_update_launch_job_t;
 
 static void *update_launch_worker(void *arg) {
@@ -415,11 +465,11 @@ static void *update_launch_worker(void *arg) {
     tr_wl_panel_t *p = job->panel;
 
     char toast[96] = { 0 };
-    if (tr_update_launch_terminal(job->latest, job->pkg_url)) {
+    if (tr_update_launch_terminal(job->latest, job->pkg_url, job->sha256)) {
         snprintf(toast, sizeof(toast), "Opening terminal to update...");
     } else {
-        char cmd[512];
-        if (!tr_update_format_command(job->latest, job->pkg_url, cmd, sizeof(cmd))) {
+        char cmd[1024];
+        if (!tr_update_format_command(job->latest, job->pkg_url, job->sha256, cmd, sizeof(cmd))) {
             snprintf(toast, sizeof(toast), "No update command available");
         } else if (tr_omarchy_copy_text(cmd)) {
             snprintf(toast, sizeof(toast), "Copied update command");
@@ -485,6 +535,7 @@ static void action_run_update(tr_wl_panel_t *p) {
     job->panel = p;
     snprintf(job->latest, sizeof(job->latest), "%s", p->state.update_latest);
     snprintf(job->pkg_url, sizeof(job->pkg_url), "%s", p->state.update_pkg_url);
+    snprintf(job->sha256, sizeof(job->sha256), "%s", p->state.update_sha256);
 
     pthread_mutex_lock(&p->update_mu);
     p->update_done = false;
@@ -559,7 +610,22 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
         action_rotate_direct_token(p);
         break;
     case TR_HIT_FOOTER_UPDATE:
+        if (p->state.update_available && p->state.update_latest[0]) {
+            p->state.update_sheet_open = !p->state.update_sheet_open;
+            tr_panel_relayout(p);
+        }
+        break;
+    case TR_HIT_UPDATE_SHEET_NOW:
+        p->state.update_sheet_open = false;
+        tr_panel_relayout(p);
         action_run_update(p);
+        break;
+    case TR_HIT_UPDATE_SHEET_LATER:
+    case TR_HIT_UPDATE_SHEET_BACKDROP:
+        if (p->state.update_sheet_open) {
+            p->state.update_sheet_open = false;
+            tr_panel_relayout(p);
+        }
         break;
     case TR_HIT_FOOTER_VERSION: {
         char msg[96];

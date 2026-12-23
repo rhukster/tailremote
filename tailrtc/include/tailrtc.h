@@ -76,6 +76,7 @@ typedef struct tailrtc_stats_s {
     int datachannel_open;
     char negotiated_profile_level_id[16];
     char negotiated_fmtp[128];
+    int negotiated_h265_profile_id;
 } tailrtc_stats_t;
 
 /*
@@ -96,6 +97,12 @@ void tailrtc_destroy(tailrtc_t *rtc);
  * before calling tailrtc_handle_offer().
  */
 void tailrtc_set_preferred_codec(tailrtc_t *rtc, const char *codec);
+
+/*
+ * Enables (1) or disables (0) HEVC Main10 (profile-id=2) preference during SDP
+ * negotiation before calling tailrtc_handle_offer().
+ */
+void tailrtc_set_prefer_h265_main10(tailrtc_t *rtc, int enabled);
 
 /*
  * Enables (1) or disables (0) strict Tailscale-only ICE/UDP enforcement
@@ -138,6 +145,9 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
  * Returns 0 on success, negative on error or if DataChannel is not open.
  */
 int tailrtc_send_datachannel(tailrtc_t *rtc, const char *utf8, size_t len);
+int tailrtc_send_datachannel_binary(tailrtc_t *rtc, const uint8_t *data, size_t len);
+
+#define TAILRTC_AUDIO_MAX_PAYLOAD 1200u
 
 /*
  * Enqueues an encoded Opus audio packet into the priority audio ring (zero malloc,
