@@ -68,6 +68,11 @@ int tr_transfer_build_uri_list(tr_transfer_t *t, const char *const *rel_paths, s
 /* Move staged clipboard/drop files into ~/Downloads as a lossless fallback. Returns count moved. */
 int tr_transfer_move_staged_to_downloads(tr_transfer_t *t, const char *const *rel_paths, size_t count);
 
+typedef bool (*tr_clipboard_event_cb)(void *ctx, const uint8_t *frame, size_t len, uint64_t revision);
+void tr_transfer_monitor_clipboard(tr_transfer_t *t, tr_clipboard_event_cb cb, void *ctx);
+void tr_transfer_clipboard_begin(tr_transfer_t *t);
+void tr_transfer_clipboard_suppress(tr_transfer_t *t);
+
 #ifdef __cplusplus
 }
 #endif

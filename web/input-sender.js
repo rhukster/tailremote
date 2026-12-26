@@ -577,6 +577,10 @@ export function inputSender(channel, mouseChannel) {
         new Uint8Array(buf, 3).set(encoded);
         channel.send(buf);
       }
+    } else if (event.type === 'sas') {
+      flushMoveReliable();
+      flushWheel(true);
+      channel.send('sas');
     }
     return true;
   };

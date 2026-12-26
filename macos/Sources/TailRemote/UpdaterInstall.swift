@@ -7,31 +7,33 @@ extension AppUpdater {
 
     func fetchManifest(
         completion: @escaping @MainActor (Result<UpdateManifest, Error>) -> Void
-    ) -> URLSessionDataTask {
+    ) {
         let config = makeSessionConfiguration()
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 15
-        let session = URLSession(configuration: config)
-        var request = URLRequest(url: Self.manifestURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let task = session.dataTask(with: request) { data, response, error in
-            let result: Result<UpdateManifest, Error>
-            if let error {
-                result = .failure(error)
-            } else if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), let data {
-                result = Result { try UpdateManifest(data: data) }
-            } else {
-                result = .failure(NSError(domain: "TailRemoteUpdater", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "Update server returned an unexpected response."
-                ]))
+        let endpoint = manifestEndpoint
+        DispatchQueue.global(qos: .utility).async {
+            config.timeoutIntervalForRequest = 10
+            config.timeoutIntervalForResource = 15
+            let session = URLSession(configuration: config)
+            var request = URLRequest(url: endpoint)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let task = session.dataTask(with: request) { data, response, error in
+                let result: Result<UpdateManifest, Error>
+                if let error {
+                    result = .failure(error)
+                } else if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), let data {
+                    result = Result { try UpdateManifest(data: data) }
+                } else {
+                    result = .failure(NSError(domain: "TailRemoteUpdater", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "Update server returned an unexpected response."
+                    ]))
+                }
+                DispatchQueue.main.async {
+                    completion(result)
+                }
             }
-            DispatchQueue.main.async {
-                completion(result)
-            }
+            task.resume()
+            session.finishTasksAndInvalidate()
         }
-        task.resume()
-        session.finishTasksAndInvalidate()
-        return task
     }
 
     func downloadWithFallback(
