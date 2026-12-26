@@ -642,6 +642,7 @@ final class HubViewModel {
                 try await self.serviceHooks.setLaunchAtLogin(enabled)
             } catch {
                 caught = error
+                ForkLog.write("login item \(enabled ? "register" : "unregister") failed: \(error)")
             }
             PlatformStatusCache.shared.invalidate()
             self.handleServiceToggleResult(
@@ -661,6 +662,7 @@ final class HubViewModel {
                 try self.serviceHooks.setLockScreen(enabled)
             } catch {
                 caught = error
+                ForkLog.write("remote unlock daemon \(enabled ? "register" : "unregister") failed: \(error)")
             }
             self.handleServiceToggleResult(
                 .remoteUnlock,

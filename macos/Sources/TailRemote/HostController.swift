@@ -43,6 +43,8 @@ final class HostController {
         engine.onAllSessionsClosed = { [weak self] in
             self?.scheduleDisplayRestore()
         }
+        LocalInputGuard.shared.start()
+        LocalInputGuard.shared.onEscape = { [weak self] in self?.localTakeover() }
         engine.onSessionCountChanged = { [weak self] count in
             if count > 0 { self?.cancelDisplayRestore() }
             self?.transfer.setWatching(count > 0)
@@ -58,6 +60,15 @@ final class HostController {
         return engine
     }()
 
+    /// Escape at the Mac: end the remote session and give the person there their displays back.
+    private func localTakeover() {
+        guard displays.isConsolidated, !displays.consolidationSuspended else { return }
+        displays.noteLocalTakeover()
+        ForkLog.write("local takeover: Escape pressed at the Mac")
+        media.closeAll(reason: "taken back at the Mac")
+        scheduleDisplayRestore(after: .zero, announce: true)
+    }
+
     private func cancelDisplayRestore() {
         restoreTask?.cancel()
     }
@@ -69,12 +80,12 @@ final class HostController {
         }
     }
 
-    func scheduleDisplayRestore() {
+    func scheduleDisplayRestore(after delay: Duration? = nil, announce: Bool = false) {
         let previous = restoreTask
         previous?.cancel()
         restoreTaskID &+= 1
         let id = restoreTaskID
-        let delay = displayRestoreDelay
+        let delay = delay ?? displayRestoreDelay
         restoreTask = Task { @MainActor [weak self] in
             defer {
                 if self?.restoreTaskID == id { self?.restoreTask = nil }
@@ -82,7 +93,12 @@ final class HostController {
             if let previous { await previous.value }
             try? await Task.sleep(for: delay)
             guard let self, !Task.isCancelled, self.restoreTaskID == id, self.media.sessionCount == 0 else { return }
+            // The virtual desktop goes first: the physical displays come back on, then their modes.
+            await self.displays.releaseConsolidation()
+            guard !Task.isCancelled, self.restoreTaskID == id, self.media.sessionCount == 0 else { return }
+            self.displays.removeSessionVirtual()
             await self.displays.restoreMatchedModes()
+            if announce { LocalInputGuard.speak("Remote session ended.") }
         }
     }
 
@@ -286,6 +302,60 @@ final class HostController {
                 response = try await handleDropTarget(req)
             case ("POST", "/api/clipboard"):
                 response = try await handleClipboardPost(req)
+            case ("POST", "/api/virtual-type"):
+                // The Desktop | Extra switch on the virtual display's row converts it in place.
+                let v = try JSONObject.decode(req.body)
+                guard let type = v["type"] as? String, type == "desktop" || type == "extra" else {
+                    throw PlatformError("Supply type: desktop or extra.", status: 400)
+                }
+                switch (displays.currentVirtualType, type) {
+                case ("desktop", "extra"):
+                    try displays.setConsolidateEnabled(false)
+                    await waitForCancelledDisplayRestore()
+                    if displays.isConsolidated { await displays.releaseConsolidation() }
+                    try displays.makeVirtualPermanent()
+                case ("extra", "desktop"):
+                    guard !displays.consolidationSuspended else {
+                        throw PlatformError("The Mac was just taken back locally; try again in a few minutes.", status: 409)
+                    }
+                    try displays.makeVirtualSession()
+                    try displays.setConsolidateEnabled(true)
+                    await waitForCancelledDisplayRestore()
+                    if media.sessionCount > 0 {
+                        // Streams on a physical display move to the virtual one before those go off.
+                        _ = await displays.consolidate { [weak self] vid in await self?.media.moveAllSessions(to: vid) }
+                    } else {
+                        displays.removeSessionVirtual()
+                    }
+                default:
+                    break
+                }
+                try displays.setPreferredVirtualType(type)
+                response = ["type": type]
+            case ("POST", "/api/consolidate"):
+                // The viewer's "+ Virtual desktop" row turns this on; the × on TailRemote Display turns it off.
+                let v = try JSONObject.decode(req.body)
+                guard let enabled = JSONObject.bool(v, "enabled") else {
+                    throw PlatformError("Supply enabled.", status: 400)
+                }
+                if enabled, displays.resolve("virtual") != nil, !displays.sessionModeAvailable, !displays.isConsolidated {
+                    throw PlatformError("Remove the extra virtual display first.", status: 409)
+                }
+                try displays.setConsolidateEnabled(enabled)
+                ForkLog.write("virtual desktop turned \(enabled ? "on" : "off") from the viewer")
+                response = ["enabled": displays.consolidateEnabled]
+            case ("POST", let p) where p.hasPrefix("/api/displays/") && p.hasSuffix("/mode")
+                    && p.split(separator: "/").count == 4 && String(p.split(separator: "/")[2]) == PlatformDisplays.sessionDisplayID
+                    && displays.resolve("virtual") == nil:
+                // The viewer matches the session display to its own screen before it exists.
+                let mode = try JSONObject.decode(req.body)
+                guard let width = try JSONObject.optInt(mode, "width"),
+                      let height = try JSONObject.optInt(mode, "height"),
+                      let hiDPI = try JSONObject.optBool(mode, "hiDPI") else {
+                    throw PlatformError("Supply width, height and hiDPI.", status: 400)
+                }
+                try displays.setSessionSize(width: width, height: height, hiDPI: hiDPI)
+                response = displays.sessionRow()
             case ("POST", "/api/displays"):
                 response = try await handleDisplaysPost(req)
             case ("DELETE", let p) where p.hasPrefix("/api/displays/"):

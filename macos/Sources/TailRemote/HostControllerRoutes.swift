@@ -48,10 +48,15 @@ extension HostController {
         case ("DELETE", let p) where p.hasPrefix("/api/sessions/"):
             let sessionID = String(p.dropFirst("/api/sessions/".count))
             try authorizeSessionAccess(req, sessionID: sessionID)
-            media.close(sessionID: sessionID)
+            media.close(sessionID: sessionID, reason: "viewer closed it")
             return [:] as [String: String]
         case ("GET", "/api/clipboard"):
             return ["text": transfer.clipboardText()]
+        case ("DELETE", "/api/displays/\(PlatformDisplays.sessionDisplayID)"):
+            // The viewer then switches to a physical display, which restores the Mac's displays.
+            try displays.setConsolidateEnabled(false)
+            ForkLog.write("virtual desktop turned off from the viewer")
+            return [:] as [String: String]
         default:
             return nil
         }
@@ -72,6 +77,8 @@ extension HostController {
             "launchAtLogin": system.launchAtLogin,
             "connections": media.sessionCount, "sessions": sessions,
             "displays": displays.list(),
+            "consolidate": ["enabled": displays.consolidateEnabled, "active": displays.isConsolidated, "suspended": displays.consolidationSuspended,
+                            "type": displays.preferredVirtualType],
             "codecs": media.supportedCodecs, "localSettings": req.local,
             "update": AppUpdater.shared.remoteStatusPayload(),
             "direct": directStatusPayload(includeToken: req.local),
@@ -215,6 +222,13 @@ extension HostController {
             throw PlatformError("This is your own Mac. Choose another desktop from the TailRemote menu.", status: 409)
         }
         do {
+            // The virtual desktop has to exist before parseOffer resolves the display.
+            let requestedDisplay = (try? JSONObject.decode(req.body))?["displayID"] as? String
+            if requestedDisplay == PlatformDisplays.sessionDisplayID && displays.sessionModeAvailable {
+                // A reconnect inside the restore grace period keeps the consolidated desktop.
+                await waitForCancelledDisplayRestore()
+                _ = await displays.consolidate()
+            }
             let parsed = try parseOffer(req)
             let hostIPs: [String]
             let viewer: TSAccess.Node?
@@ -245,6 +259,17 @@ extension HostController {
                 ownerClientIP: Self.normalizeClientIP(req.clientIP),
                 switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace
             )
+            if let requestedDisplay {
+                let gotMainInstead = requestedDisplay == PlatformDisplays.sessionDisplayID && !displays.isConsolidated
+                if displays.isConsolidatedAlias(requestedDisplay) || displays.isRemovedSessionVirtual(requestedDisplay) || gotMainInstead {
+                    // The viewer asked for a display that is off or gone and got another one;
+                    // have it re-read the display list so its display menu shows the right name.
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(3))
+                        self?.media.broadcast("display-configuration-changed")
+                    }
+                }
+            }
             return ["sessionID": result.sessionID, "sdp": result.sdp]
         } catch {
             media.lastSessionError = error.localizedDescription
@@ -272,16 +297,6 @@ extension HostController {
             }
             return ["sdp": answer]
         } else if action == "stream" || action == "display" {
-            let targetDisplay: CGDirectDisplayID?
-            if action == "display" {
-                guard let requested = try JSONObject.optString(body, "displayId"),
-                      let resolved = displays.resolve(requested) else {
-                    throw PlatformError("Display not found.", status: 404)
-                }
-                targetDisplay = resolved
-            } else {
-                targetDisplay = nil
-            }
             let maxBitrateMbps = try JSONObject.optInt(body, "maxBitrateMbps")
             let updateBitrate = try JSONObject.optBool(body, "updateBitrate") == true
             let fps = try JSONObject.optInt(body, "fps")
@@ -295,6 +310,36 @@ extension HostController {
             if updateMaxSize && !((maxWidth == 0 && maxHeight == 0) ||
                 (320...16384).contains(maxWidth) && (320...16384).contains(maxHeight)) {
                 throw PlatformError("Invalid capture size.", status: 400)
+            }
+            let targetDisplay: CGDirectDisplayID?
+            var leftSessionDisplay: CGDirectDisplayID?
+            if action == "display" {
+                guard let requested = try JSONObject.optString(body, "displayId") else {
+                    throw PlatformError("Display not found.", status: 404)
+                }
+                if requested == PlatformDisplays.sessionDisplayID && displays.sessionModeAvailable && !displays.isConsolidated {
+                    // Physical -> virtual desktop: move the stream onto the new session display
+                    // before the physical displays go off, so the capture survives.
+                    await waitForCancelledDisplayRestore()
+                    _ = await displays.consolidate { [weak self] vid in
+                        _ = try? await self?.media.switchDisplay(
+                            sessionID: sessionID, displayID: vid, maxBitrateMbps: maxBitrateMbps,
+                            updateBitrate: updateBitrate, fps: fps, showCursor: showCursor)
+                    }
+                    ForkLog.write("session \(sessionID.prefix(8)) switched to the virtual desktop")
+                } else if displays.isConsolidated && displays.isConsolidatedAlias(requested) {
+                    // Virtual desktop -> physical display: turn the displays back on first; the
+                    // session display goes once nothing streams from it.
+                    leftSessionDisplay = displays.resolve(PlatformDisplays.sessionDisplayID)
+                    await displays.releaseConsolidation()
+                    ForkLog.write("session \(sessionID.prefix(8)) switched to physical display \(requested)")
+                }
+                guard let resolved = displays.resolve(requested) else {
+                    throw PlatformError("Display not found.", status: 404)
+                }
+                targetDisplay = resolved
+            } else {
+                targetDisplay = nil
             }
             let ok: Bool
             if let targetDisplay {
@@ -311,6 +356,9 @@ extension HostController {
                 )
             }
             guard ok else { throw PlatformError("Session closed.", status: 404) }
+            if let leftSessionDisplay, !media.isShowing(displayID: leftSessionDisplay) {
+                displays.removeSessionVirtual()
+            }
             return updateMaxSize && targetDisplay == nil ? ["maxSizeApplied": true] : [:]
         }
         throw PlatformError("Unknown endpoint.", status: 404)

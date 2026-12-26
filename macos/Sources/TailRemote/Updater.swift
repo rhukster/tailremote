@@ -6,7 +6,12 @@ final class AppUpdater {
     static let shared = AppUpdater()
     static let didChangeNotification = Notification.Name("TailRemoteAppUpdaterDidChange")
 
-    nonisolated static let manifestURL = URL(string: "https://updates.tailremote.com/latest.json")!
+    /// Fork builds update from the fork's own GitHub releases (`fork-release.sh` publishes `latest.json`
+    /// there). The Team ID check in `extractAndVerifyApp` means only fork-signed builds ever install.
+    nonisolated static let isForkBuild = true
+    nonisolated static let manifestURL = isForkBuild
+        ? URL(string: "https://github.com/rhukster/tailremote/releases/latest/download/latest.json")!
+        : URL(string: "https://updates.tailremote.com/latest.json")!
     private static let appBundleRequiredMessage = "Automatic updates are only available when running from TailRemote.app."
 
     enum State: Equatable {

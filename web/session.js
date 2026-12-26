@@ -267,7 +267,12 @@ export function initSession({
       return;
     }
     claimTab(display.id);
-    if (hadPicture) {
+    const settingUpVirtual = display.id === 'tailremote-session' && !host.consolidate?.active;
+    if (settingUpVirtual) {
+      ov()?.showConnection(t('conn.settingUpVirtual'));
+      $('connectionSub').textContent = t('conn.settingUpVirtualSub', { name: host.name });
+      $('connectionSub').hidden = false;
+    } else if (hadPicture) {
       connectOverlayTimer = setTimeout(() => {
         if (generation === version) ov()?.showConnection(t('conn.connectingTo', { name: host.name }));
       }, 1500);

@@ -18,6 +18,16 @@ const DEFAULT_FETCH_TIMEOUT_MS = 4000;
 const STORAGE_PREFIX = 'tailremote.i18n.';
 
 const EN_DICT = {
+  // Fork (virtual desktop): English only; other languages fall back to these.
+  "conn.settingUpVirtual": "Setting up the virtual display…",
+  "conn.settingUpVirtualSub": "{name} is turning off its own displays and moving every window onto a display sized for this screen. This takes a few seconds.",
+  "panel.addVirtualDesktopTitle": "Add a virtual desktop: the Mac’s own displays turn off and every window moves onto a display sized for this screen, like Screen Sharing. Removed again when you disconnect.",
+  "panel.addExtraDisplayTitle": "Add an extra display matched 1:1 to this screen, alongside the Mac’s own displays",
+  "panel.typeDesktop": "Desktop",
+  "panel.typeDesktopTitle": "Virtual desktop: the Mac’s own displays are off and every window is on this display",
+  "panel.typeExtra": "Extra",
+  "panel.typeExtraTitle": "Extra display alongside the Mac’s own displays",
+  "panel.removeVirtualDesktop": "Turn off the virtual desktop and go back to the Mac’s displays",
   "stage.aria": "Remote desktop",
   "hud.connecting": "Connecting…",
   "hud.waiting": "Waiting…",

@@ -236,13 +236,14 @@ final class MediaEngine {
             ownerClientIP: ownerClientIP,
             clientID: clientID
         )
-        session.didFinish = { [weak self] in Task { @MainActor in self?.close(sessionID: id) } }
+        session.didFinish = { [weak self, weak session] in Task { @MainActor in self?.close(sessionID: id, reason: session?.finishReason ?? "finished") } }
         session.didCaptureStop = { [weak self] in self?.scheduleCaptureRestart() }
         session.didStart = { [weak self] in self?.lastSessionError = nil }
         session.didFail = { [weak self] error in self?.lastSessionError = error.localizedDescription }
         session.wireCallbacks()
 
         sessions[id] = session
+        ForkLog.write("session \(id.prefix(8)) opened on display \(displayID), \(sessions.count) total")
         updateActivity()
         do {
             // The opposite host can see this reservation before either side starts capture.
@@ -379,6 +380,21 @@ final class MediaEngine {
         return result
     }
 
+    func isShowing(displayID: CGDirectDisplayID) -> Bool {
+        sessions.values.contains { $0.displayID == displayID }
+    }
+
+    /// Moves every session that isn't already on `displayID` onto it, keeping its stream settings.
+    func moveAllSessions(to displayID: CGDirectDisplayID) async {
+        for (id, session) in sessions where session.displayID != displayID {
+            _ = try? await switchDisplay(sessionID: id, displayID: displayID, maxBitrateMbps: nil, updateBitrate: false, fps: nil)
+        }
+    }
+
+    func closeAll(reason: String) {
+        for id in Array(sessions.keys) { close(sessionID: id, reason: reason) }
+    }
+
     private func closeOtherClients(keeping clientID: String, excluding currentID: String) {
         let displaced = sessions.compactMap { (sessionID, session) -> (String, ActiveSession)? in
             guard sessionID != currentID, session.clientID != clientID else { return nil }
@@ -386,12 +402,13 @@ final class MediaEngine {
         }
         for (sessionID, session) in displaced {
             session.sendMessage("session-replaced")
-            close(sessionID: sessionID)
+            close(sessionID: sessionID, reason: "replaced by another client")
         }
     }
 
-    func close(sessionID: String) {
+    func close(sessionID: String, reason: String = "unspecified") {
         let removed = sessions.removeValue(forKey: sessionID)
+        if removed != nil { ForkLog.write("session \(sessionID.prefix(8)) closed: \(reason), \(sessions.count) left") }
         removed?.shutdown()
         updateActivity()
         if removed != nil && sessions.isEmpty {
@@ -403,6 +420,7 @@ final class MediaEngine {
 @MainActor
 private final class ActiveSession {
     private static let pictureReady = "video-ready".data(using: .utf8)!
+    var finishReason = "capture start failed"
     private static let requestKeyframe = "request-keyframe".data(using: .utf8)!
 
     let transport: TailRTCSession
@@ -593,6 +611,7 @@ private final class ActiveSession {
             }
         }
         transport.onDisconnected = { [weak self] in
+            self?.finishReason = "transport disconnected"
             self?.didFinish?()
         }
         controls.onTextFocus = { [weak self] frame in
